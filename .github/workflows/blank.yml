@@ -1,113 +1,136 @@
-name: RDP
+name: RDP-Otimizado
 
 on:
   workflow_dispatch:
 
 jobs:
-  secure-rdp:
+  rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360   # 6h e o maximo que o GitHub permite
 
     steps:
-      - name: Configure Core RDP Settings
+      - name: Configurar RDP
         run: |
-          # Enable Remote Desktop and disable Network Level Authentication (if needed)
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
-                             -Name "fDenyTSConnections" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "UserAuthentication" -Value 0 -Force
-          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
-                             -Name "SecurityLayer" -Value 0 -Force
+          # Liga o Remote Desktop
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
 
-          # Remove any existing rule with the same name to avoid duplication
-          netsh advfirewall firewall delete rule name="RDP-Tailscale"
-          
-          # For testing, allow any incoming connection on port 3389
-          netsh advfirewall firewall add rule name="RDP-Tailscale" `
-            dir=in action=allow protocol=TCP localport=3389
+          $rdp = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          # NLA continua desligada (como no seu original)
+          Set-ItemProperty -Path $rdp -Name "UserAuthentication" -Value 0 -Force
+          # 1 = modo padrao do Windows (TLS). Se o Windows App nao conectar, troque por 0 (como era antes)
+          Set-ItemProperty -Path $rdp -Name "SecurityLayer" -Value 1 -Force
 
-          # (Optional) Restart the Remote Desktop service to ensure changes take effect
+          # Firewall: so a rede Tailscale entra, em TCP e UDP.
+          # O original so abria TCP; com UDP liberado o RDP fica bem mais fluido.
+          New-NetFirewallRule -DisplayName "RDP-Tailscale-TCP" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "RDP-Tailscale-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+
+      - name: Otimizar desempenho da sessao
+        run: |
+          # Nenhum destes ajustes e critico: se algum falhar, o job continua
+          $ErrorActionPreference = 'Continue'
+
+          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
+
+          # Limita a resolucao da sessao a 1280x720: menos pixels = menos CPU e menos dados na rede
+          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value 1280 -Type DWord
+          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value 720 -Type DWord
+
+          # Sem papel de parede na sessao remota
+          Set-ItemProperty -Path $ts -Name "fNoRemoteDesktopWallpaper" -Value 1 -Type DWord
+
+          # Nao abre o Server Manager no login (gasta CPU e RAM sem necessidade)
+          $sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
+          if (-not (Test-Path $sm)) { New-Item -Path $sm -Force | Out-Null }
+          Set-ItemProperty -Path $sm -Name "DoNotOpenServerManagerAtLogon" -Value 1 -Type DWord
+
+          # Liga o servico de audio (vem desligado no Windows Server) para o som funcionar no RDP
+          try {
+            Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction Stop
+            Start-Service -Name Audiosrv -ErrorAction Stop
+          } catch { Write-Host "Audio nao iniciou: $($_.Exception.Message)" }
+
+          # Plano de energia de alto desempenho
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+
+          # Reinicia o servico de RDP para aplicar tudo
           Restart-Service -Name TermService -Force
+          exit 0
 
-      - name: Create RDP User with Secure Password
+      - name: Criar usuario
         run: |
-          Add-Type -AssemblyName System.Security
-          $charSet = @{
-              Upper   = [char[]](65..90)      # A-Z
-              Lower   = [char[]](97..122)     # a-z
-              Number  = [char[]](48..57)      # 0-9
-              Special = ([char[]](33..47) + [char[]](58..64) +
-                         [char[]](91..96) + [char[]](123..126)) # Special characters
-          }
-          $rawPassword = @()
-          $rawPassword += $charSet.Upper | Get-Random -Count 4
-          $rawPassword += $charSet.Lower | Get-Random -Count 4
-          $rawPassword += $charSet.Number | Get-Random -Count 4
-          $rawPassword += $charSet.Special | Get-Random -Count 4
-          $password = -join ($rawPassword | Sort-Object { Get-Random })
-          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "Skyro" -Password $securePass -AccountNeverExpires
+          # Senha so com letras e numeros, sem caracteres confusos (I, l, O, 0, 1),
+          # para ficar facil de digitar no celular
+          $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray()
+          $lower = 'abcdefghijkmnpqrstuvwxyz'.ToCharArray()
+          $digit = '23456789'.ToCharArray()
+          $chars = @()
+          $chars += $upper | Get-Random -Count 5
+          $chars += $lower | Get-Random -Count 5
+          $chars += $digit | Get-Random -Count 4
+          $password = -join ($chars | Sort-Object { Get-Random })
+
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "Skyro" -Password $secure -AccountNeverExpires -PasswordNeverExpires | Out-Null
           Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
-          
-          echo "RDP_CREDS=User: Skyro | Password: $password" >> $env:GITHUB_ENV
-          
-          if (-not (Get-LocalUser -Name "Skyro")) {
-              Write-Error "User creation failed"
-              exit 1
-          }
 
-      - name: Install Tailscale
-        run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-          
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
-          Remove-Item $installerPath -Force
+          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password"
 
-      - name: Establish Tailscale Connection
+      - name: Instalar Tailscale
         run: |
-          # Bring up Tailscale with the provided auth key and set a unique hostname
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} --hostname=gh-runner-$env:GITHUB_RUN_ID
-          
-          # Wait for Tailscale to assign an IP
-          $tsIP = $null
-          $retries = 0
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-              Start-Sleep -Seconds 5
-              $retries++
+          $msi = "$env:TEMP\tailscale.msi"
+          $urls = @(
+            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi",
+            "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          )
+          foreach ($u in $urls) {
+            try {
+              Invoke-WebRequest -Uri $u -OutFile $msi -ErrorAction Stop
+              break
+            } catch { Write-Host "Falhou o download: $u" }
           }
-          
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
-      
-      - name: Verify RDP Accessibility
-        run: |
-          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
-          
-          # Test connectivity using Test-NetConnection against the Tailscale IP on port 3389
-          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389
-          if (-not $testResult.TcpTestSucceeded) {
-              Write-Error "TCP connection to RDP port 3389 failed"
-              exit 1
-          }
-          Write-Host "TCP connectivity successful!"
+          if (-not (Test-Path $msi)) { throw "Nao foi possivel baixar o Tailscale." }
 
-      - name: Maintain Connection
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
+
+      - name: Conectar ao Tailscale
+        env:
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
-          Write-Host "`n=== RDP ACCESS ==="
-          Write-Host "Address: $env:TAILSCALE_IP"
-          Write-Host "Username: Skyro"
-          Write-Host "Password: $(echo $env:RDP_CREDS)"
-          Write-Host "==================`n"
-          
-          # Keep runner active indefinitely (or until manually cancelled)
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $ts up --authkey=$env:TS_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID --accept-dns=false
+
+          $ip = $null
+          for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
+            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+            if (-not $ip) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ip) { throw "Tailscale nao recebeu IP. Confira o secret TAILSCALE_AUTH_KEY." }
+          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip"
+
+          # Diagnostico: procure "UDP: true" na saida abaixo.
+          # Se aparecer "UDP: false", a conexao tende a passar por relay e fica mais lenta.
+          & $ts netcheck
+          exit 0
+
+      - name: Acesso RDP e manter ativo
+        run: |
+          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          Write-Host ""
+          Write-Host "=============== ACESSO (Windows App) ==============="
+          Write-Host "Endereco: $env:TAILSCALE_IP"
+          Write-Host "Usuario:  Skyro"
+          Write-Host "Senha:    $env:RDP_PASS"
+          Write-Host "====================================================="
+          Write-Host ""
+
+          # A cada 5 min mostra o status do Tailscale.
+          # Com o celular conectado, veja se a linha dele diz "direct" (bom) ou "relay" (mais lento).
           while ($true) {
-              Write-Host "[$(Get-Date)] RDP Active - Use Ctrl+C in workflow to terminate"
-              Start-Sleep -Seconds 300
+            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP ativo. Conexoes Tailscale:"
+            & $ts status
+            Start-Sleep -Seconds 300
           }
