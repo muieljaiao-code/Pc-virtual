@@ -1,17 +1,33 @@
-name: RDP-Turbo
+\name: RDP-Turbo
 
 on:
   workflow_dispatch:
+    inputs:
+      resolucao:
+        description: "Resolucao da sessao (menor = mais leve e menos travado)"
+        type: choice
+        default: "960x540"
+        options:
+          - "1280x720"
+          - "1024x576"
+          - "960x540"
+          - "832x468"
+      desligar_antivirus:
+        description: "Desligar o antivirus em tempo real (libera CPU)"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
 
 env:
-  # Mude para "false" se nao quiser desligar o antivirus nessa maquina temporaria
-  DESLIGAR_ANTIVIRUS: "true"
-  # Resolucao maxima da sessao remota (menos pixels = menos CPU). Se achar pequeno, use 1280 e 720.
-  RES_X: "1024"
-  RES_Y: "576"
+  RESOLUCAO: ${{ inputs.resolucao }}
+  DESLIGAR_ANTIVIRUS: ${{ inputs.desligar_antivirus }}
 
 jobs:
   rdp:
+    # So roda se foi voce (o dono do repositorio) que apertou o botao
+    if: github.actor == github.repository_owner
     runs-on: windows-latest
     timeout-minutes: 360   # 6h e o maximo que o GitHub permite
 
@@ -45,12 +61,12 @@ jobs:
           $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
 
-          # Limita a resolucao da sessao (menos pixels = menos CPU e menos dados na rede)
-          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$env:RES_X) -Type DWord
-          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$env:RES_Y) -Type DWord
-
-          # Sem papel de parede na sessao remota
-          Set-ItemProperty -Path $ts -Name "fNoRemoteDesktopWallpaper" -Value 1 -Type DWord
+          # Limita a resolucao da sessao (menos pixels = menos CPU, menos rede e menos trabalho pro celular)
+          $res = if ($env:RESOLUCAO) { $env:RESOLUCAO } else { "960x540" }
+          $partes = $res -split 'x'
+          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$partes[0]) -Type DWord
+          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$partes[1]) -Type DWord
+          Write-Host "Resolucao maxima da sessao: $res"
 
           # Nao abre o Server Manager no login
           $sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
@@ -160,6 +176,7 @@ jobs:
           exit 0
 
       - name: Acesso RDP e diagnostico
+        shell: powershell
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
 
@@ -170,8 +187,43 @@ jobs:
           if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
           else { Write-Host "Senha:    a que voce colocou no secret RDP_PASSWORD" }
           Write-Host "====================================================="
+          Write-Host "Depois de conectar, procure nas linhas novas do log a que comeca com >>> GARGALO"
 
-          # A cada 2 minutos mostra o que esta pesando na maquina, o codec do RDP e a conexao do Tailscale
+          # Contadores de desempenho do proprio RDP: dizem por que o video esta pulando quadros
+          function Show-Rdp {
+            $caminhos = @()
+            foreach ($nome in 'RemoteFX Graphics', 'RemoteFX Network') {
+              $set = Get-Counter -ListSet $nome -ErrorAction SilentlyContinue
+              if ($set) {
+                $caminhos += $set.PathsWithInstances | Where-Object { $_ -match 'Skipped|Output Frames|Average Encoding Time|Current TCP RTT|Current UDP RTT' }
+              }
+            }
+            if (-not $caminhos) { Write-Host "RDP: ninguem conectado ainda (ou contadores indisponiveis)."; return }
+
+            $amostras = @(Get-Counter -Counter $caminhos -SampleInterval 2 -MaxSamples 2 -ErrorAction Stop)
+            $v = @{}
+            foreach ($s in $amostras[-1].CounterSamples) { $v[$s.Path.ToLower()] = $s.CookedValue }
+
+            function Maior($padrao) {
+              $m = 0
+              foreach ($k in $v.Keys) { if ($k -match $padrao -and $v[$k] -gt $m) { $m = $v[$k] } }
+              return [math]::Round($m, 1)
+            }
+
+            $srv = Maior 'insufficient server'
+            $rede = Maior 'insufficient network'
+            $cel = Maior 'insufficient client'
+            Write-Host "RDP: quadros/s enviados: $(Maior 'output frames') | tempo medio de codificacao: $(Maior 'average encoding time')"
+            Write-Host "RDP: quadros pulados/s -> servidor: $srv | rede: $rede | celular: $cel"
+            Write-Host "RDP: latencia TCP: $(Maior 'current tcp rtt') ms | latencia UDP: $(Maior 'current udp rtt') ms (0 = sem UDP)"
+
+            $m = [math]::Max($srv, [math]::Max($rede, $cel))
+            if ($m -lt 1) { Write-Host ">>> GARGALO: nenhum agora (quase nenhum quadro pulado)" }
+            elseif ($m -eq $srv) { Write-Host ">>> GARGALO: SERVIDOR (CPU do runner)" }
+            elseif ($m -eq $rede) { Write-Host ">>> GARGALO: REDE (internet / Tailscale)" }
+            else { Write-Host ">>> GARGALO: CELULAR (decodificacao no app)" }
+          }
+
           function Show-Diag {
             $ErrorActionPreference = 'SilentlyContinue'
             Write-Host ""
@@ -194,7 +246,8 @@ jobs:
             # Codec grafico do RDP (evento 162: "AVC Available: 1" = H.264 em uso)
             $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 162 } -MaxEvents 1
             if ($ev) { Write-Host "RDP grafico (evento 162): $($ev.Message)" }
-            else { Write-Host "RDP grafico: ainda sem sessao conectada." }
+
+            Show-Rdp
 
             Write-Host "Tailscale (procure seu celular: direct = bom, relay = mais lento):"
             & $ts status
@@ -202,5 +255,5 @@ jobs:
 
           while ($true) {
             try { Show-Diag } catch { Write-Host "Diagnostico falhou: $($_.Exception.Message)" }
-            Start-Sleep -Seconds 117
+            Start-Sleep -Seconds 55
           }
