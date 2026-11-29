@@ -1,4 +1,4 @@
-\name: RDP-Turbo
+name: RDP-Turbo
 
 on:
   workflow_dispatch:
