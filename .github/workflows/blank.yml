@@ -1,7 +1,14 @@
-name: RDP-Otimizado
+name: RDP-Turbo
 
 on:
   workflow_dispatch:
+
+env:
+  # Mude para "false" se nao quiser desligar o antivirus nessa maquina temporaria
+  DESLIGAR_ANTIVIRUS: "true"
+  # Resolucao maxima da sessao remota (menos pixels = menos CPU). Se achar pequeno, use 1280 e 720.
+  RES_X: "1024"
+  RES_Y: "576"
 
 jobs:
   rdp:
@@ -9,6 +16,12 @@ jobs:
     timeout-minutes: 360   # 6h e o maximo que o GitHub permite
 
     steps:
+      - name: Mostrar a maquina
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          Write-Host "Maquina: $($cs.NumberOfLogicalProcessors) nucleos, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GB de RAM"
+          Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "Video: $($_.Name)" }
+
       - name: Configurar RDP
         run: |
           # Liga o Remote Desktop
@@ -17,15 +30,14 @@ jobs:
           $rdp = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
           # NLA continua desligada (como no seu original)
           Set-ItemProperty -Path $rdp -Name "UserAuthentication" -Value 0 -Force
-          # 1 = modo padrao do Windows (TLS). Se o Windows App nao conectar, troque por 0 (como era antes)
+          # 1 = modo padrao do Windows (TLS). Se o Windows App nao conectar, troque por 0
           Set-ItemProperty -Path $rdp -Name "SecurityLayer" -Value 1 -Force
 
-          # Firewall: so a rede Tailscale entra, em TCP e UDP.
-          # O original so abria TCP; com UDP liberado o RDP fica bem mais fluido.
+          # Firewall: so a rede Tailscale entra, em TCP e UDP
           New-NetFirewallRule -DisplayName "RDP-Tailscale-TCP" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           New-NetFirewallRule -DisplayName "RDP-Tailscale-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
 
-      - name: Otimizar desempenho da sessao
+      - name: Otimizar desempenho
         run: |
           # Nenhum destes ajustes e critico: se algum falhar, o job continua
           $ErrorActionPreference = 'Continue'
@@ -33,17 +45,36 @@ jobs:
           $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
 
-          # Limita a resolucao da sessao a 1280x720: menos pixels = menos CPU e menos dados na rede
-          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value 1280 -Type DWord
-          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value 720 -Type DWord
+          # Limita a resolucao da sessao (menos pixels = menos CPU e menos dados na rede)
+          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$env:RES_X) -Type DWord
+          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$env:RES_Y) -Type DWord
 
           # Sem papel de parede na sessao remota
           Set-ItemProperty -Path $ts -Name "fNoRemoteDesktopWallpaper" -Value 1 -Type DWord
 
-          # Nao abre o Server Manager no login (gasta CPU e RAM sem necessidade)
+          # Nao abre o Server Manager no login
           $sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
           if (-not (Test-Path $sm)) { New-Item -Path $sm -Force | Out-Null }
           Set-ItemProperty -Path $sm -Name "DoNotOpenServerManagerAtLogon" -Value 1 -Type DWord
+
+          # Antivirus em tempo real: gasta CPU o tempo todo numa maquina de 2 a 4 nucleos.
+          # A maquina e descartavel, mas nao baixe nem abra coisas suspeitas nela.
+          if ($env:DESLIGAR_ANTIVIRUS -eq 'true') {
+            powershell.exe -NoProfile -Command 'Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true'
+            if ($LASTEXITCODE -eq 0) { Write-Host "Antivirus em tempo real desligado." }
+            else { Write-Host "Nao foi possivel desligar o antivirus (segue assim mesmo)." }
+          }
+
+          # Para servicos que nao servem pra nada aqui
+          foreach ($n in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker') {
+            if (Get-Service -Name $n -ErrorAction SilentlyContinue) {
+              try {
+                Stop-Service -Name $n -Force -ErrorAction Stop
+                Set-Service -Name $n -StartupType Disabled -ErrorAction Stop
+                Write-Host "Servico parado: $n"
+              } catch { Write-Host "Nao parou $n : $($_.Exception.Message)" }
+            }
+          }
 
           # Liga o servico de audio (vem desligado no Windows Server) para o som funcionar no RDP
           try {
@@ -59,24 +90,37 @@ jobs:
           exit 0
 
       - name: Criar usuario
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          # Senha so com letras e numeros, sem caracteres confusos (I, l, O, 0, 1),
-          # para ficar facil de digitar no celular
-          $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray()
-          $lower = 'abcdefghijkmnpqrstuvwxyz'.ToCharArray()
-          $digit = '23456789'.ToCharArray()
-          $chars = @()
-          $chars += $upper | Get-Random -Count 5
-          $chars += $lower | Get-Random -Count 5
-          $chars += $digit | Get-Random -Count 4
-          $password = -join ($chars | Sort-Object { Get-Random })
+          $password = $env:RDP_PASSWORD
+          $gerada = $false
+
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            # Em repositorio publico o log e publico: nao imprimimos senha gerada
+            if ($env:REPO_PRIVATE -eq 'false') {
+              throw "Repositorio publico: crie o secret RDP_PASSWORD (os logs sao publicos e mostrariam a senha)."
+            }
+            # Senha so com letras e numeros, sem caracteres confusos (I, l, O, 0, 1), facil de digitar no celular
+            $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray()
+            $lower = 'abcdefghijkmnpqrstuvwxyz'.ToCharArray()
+            $digit = '23456789'.ToCharArray()
+            $chars = @()
+            $chars += $upper | Get-Random -Count 5
+            $chars += $lower | Get-Random -Count 5
+            $chars += $digit | Get-Random -Count 4
+            $password = -join ($chars | Sort-Object { Get-Random })
+            $gerada = $true
+          }
 
           $secure = ConvertTo-SecureString $password -AsPlainText -Force
           New-LocalUser -Name "Skyro" -Password $secure -AccountNeverExpires -PasswordNeverExpires | Out-Null
           Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
           Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
 
-          Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password"
+          Add-Content -Path $env:GITHUB_ENV -Value "SENHA_GERADA=$gerada"
+          if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password" }
 
       - name: Instalar Tailscale
         run: |
@@ -111,26 +155,52 @@ jobs:
           if (-not $ip) { throw "Tailscale nao recebeu IP. Confira o secret TAILSCALE_AUTH_KEY." }
           Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip"
 
-          # Diagnostico: procure "UDP: true" na saida abaixo.
-          # Se aparecer "UDP: false", a conexao tende a passar por relay e fica mais lenta.
+          # Procure "UDP: true" na saida abaixo. Se for false, a conexao tende a passar por relay e fica mais lenta.
           & $ts netcheck
           exit 0
 
-      - name: Acesso RDP e manter ativo
+      - name: Acesso RDP e diagnostico
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+
           Write-Host ""
           Write-Host "=============== ACESSO (Windows App) ==============="
           Write-Host "Endereco: $env:TAILSCALE_IP"
           Write-Host "Usuario:  Skyro"
-          Write-Host "Senha:    $env:RDP_PASS"
+          if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
+          else { Write-Host "Senha:    a que voce colocou no secret RDP_PASSWORD" }
           Write-Host "====================================================="
-          Write-Host ""
 
-          # A cada 5 min mostra o status do Tailscale.
-          # Com o celular conectado, veja se a linha dele diz "direct" (bom) ou "relay" (mais lento).
-          while ($true) {
-            Write-Host "[$(Get-Date -Format 'HH:mm:ss')] RDP ativo. Conexoes Tailscale:"
+          # A cada 2 minutos mostra o que esta pesando na maquina, o codec do RDP e a conexao do Tailscale
+          function Show-Diag {
+            $ErrorActionPreference = 'SilentlyContinue'
+            Write-Host ""
+            Write-Host "----- $(Get-Date -Format 'HH:mm:ss') -----"
+
+            # CPU por processo (amostra de 3 segundos)
+            $cores = [Environment]::ProcessorCount
+            $antes = @{}
+            Get-Process | ForEach-Object { if ($null -ne $_.CPU) { $antes[$_.Id] = $_.CPU } }
+            Start-Sleep -Seconds 3
+            $linhas = Get-Process | ForEach-Object {
+              if ($null -ne $_.CPU -and $antes.ContainsKey($_.Id)) {
+                [pscustomobject]@{ Processo = $_.ProcessName; 'CPU%' = [math]::Round((($_.CPU - $antes[$_.Id]) / 3 / $cores) * 100, 1) }
+              }
+            }
+            $total = [math]::Round(($linhas | Measure-Object -Property 'CPU%' -Sum).Sum, 1)
+            Write-Host "Nucleos: $cores | CPU em uso (soma dos processos): $total%"
+            $linhas | Sort-Object 'CPU%' -Descending | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
+
+            # Codec grafico do RDP (evento 162: "AVC Available: 1" = H.264 em uso)
+            $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 162 } -MaxEvents 1
+            if ($ev) { Write-Host "RDP grafico (evento 162): $($ev.Message)" }
+            else { Write-Host "RDP grafico: ainda sem sessao conectada." }
+
+            Write-Host "Tailscale (procure seu celular: direct = bom, relay = mais lento):"
             & $ts status
-            Start-Sleep -Seconds 300
+          }
+
+          while ($true) {
+            try { Show-Diag } catch { Write-Host "Diagnostico falhou: $($_.Exception.Message)" }
+            Start-Sleep -Seconds 117
           }
