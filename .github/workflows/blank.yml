@@ -3,10 +3,17 @@ name: RDP-Turbo
 on:
   workflow_dispatch:
     inputs:
+      sistema:
+        description: "Versao do Windows (a 2022 tem interface mais leve que a latest)"
+        type: choice
+        default: "windows-2022"
+        options:
+          - "windows-2022"
+          - "windows-latest"
       resolucao:
         description: "Resolucao da sessao (menor = mais leve e menos travado)"
         type: choice
-        default: "960x540"
+        default: "832x468"
         options:
           - "1280x720"
           - "1024x576"
@@ -28,12 +35,13 @@ jobs:
   rdp:
     # So roda se foi voce (o dono do repositorio) que apertou o botao
     if: github.actor == github.repository_owner
-    runs-on: windows-latest
+    runs-on: ${{ inputs.sistema }}
     timeout-minutes: 360   # 6h e o maximo que o GitHub permite
 
     steps:
       - name: Mostrar a maquina
         run: |
+          Write-Host "Sistema: $((Get-CimInstance Win32_OperatingSystem).Caption)"
           $cs = Get-CimInstance Win32_ComputerSystem
           Write-Host "Maquina: $($cs.NumberOfLogicalProcessors) nucleos, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GB de RAM"
           Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "Video: $($_.Name)" }
