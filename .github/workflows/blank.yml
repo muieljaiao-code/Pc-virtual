@@ -1,3 +1,11 @@
+# RDP-Turbo: Windows no GitHub Actions com acesso por RDP (via Tailscale) e/ou AnyDesk
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   TAILSCALE_AUTH_KEY -> obrigatorio quando acesso = rdp ou ambos
+#   RDP_PASSWORD       -> senha do usuario Skyro (obrigatorio em repositorio publico)
+#   ANYDESK_PASSWORD   -> senha do AnyDesk (obrigatorio em repositorio publico)
+# Em repositorio privado, se a senha nao existir, o workflow gera uma e mostra no log.
+
 name: RDP-Turbo
 
 on:
@@ -10,8 +18,16 @@ on:
         options:
           - "windows-2022"
           - "windows-latest"
+      acesso:
+        description: "Como entrar na maquina (ambos = RDP e AnyDesk)"
+        type: choice
+        default: "ambos"
+        options:
+          - "ambos"
+          - "anydesk"
+          - "rdp"
       resolucao:
-        description: "Resolucao da sessao (menor = mais leve e menos travado)"
+        description: "Resolucao da sessao RDP (menor = mais leve e menos travado)"
         type: choice
         default: "832x468"
         options:
@@ -28,6 +44,7 @@ permissions:
   contents: read
 
 env:
+  ACESSO: ${{ inputs.acesso }}
   RESOLUCAO: ${{ inputs.resolucao }}
   DESLIGAR_ANTIVIRUS: ${{ inputs.desligar_antivirus }}
 
@@ -47,6 +64,7 @@ jobs:
           Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "Video: $($_.Name)" }
 
       - name: Configurar RDP
+        if: ${{ inputs.acesso != 'anydesk' }}
         run: |
           # Liga o Remote Desktop
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
@@ -69,7 +87,7 @@ jobs:
           $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
 
-          # Limita a resolucao da sessao (menos pixels = menos CPU, menos rede e menos trabalho pro celular)
+          # Limita a resolucao da sessao RDP (menos pixels = menos CPU, menos rede e menos trabalho pro celular)
           $res = if ($env:RESOLUCAO) { $env:RESOLUCAO } else { "960x540" }
           $partes = $res -split 'x'
           Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$partes[0]) -Type DWord
@@ -114,6 +132,7 @@ jobs:
           exit 0
 
       - name: Criar usuario
+        if: ${{ inputs.acesso != 'anydesk' }}
         env:
           RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
           REPO_PRIVATE: ${{ github.event.repository.private }}
@@ -146,7 +165,10 @@ jobs:
           Add-Content -Path $env:GITHUB_ENV -Value "SENHA_GERADA=$gerada"
           if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password" }
 
+      # Em "ambos", se o Tailscale falhar o AnyDesk ainda funciona (e vice-versa)
       - name: Instalar Tailscale
+        if: ${{ inputs.acesso != 'anydesk' }}
+        continue-on-error: ${{ inputs.acesso == 'ambos' }}
         run: |
           $msi = "$env:TEMP\tailscale.msi"
           $urls = @(
@@ -165,6 +187,8 @@ jobs:
           Remove-Item $msi -Force
 
       - name: Conectar ao Tailscale
+        if: ${{ inputs.acesso != 'anydesk' }}
+        continue-on-error: ${{ inputs.acesso == 'ambos' }}
         env:
           TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
         run: |
@@ -183,19 +207,84 @@ jobs:
           & $ts netcheck
           exit 0
 
-      - name: Acesso RDP e diagnostico
+      - name: Instalar AnyDesk
+        if: ${{ inputs.acesso != 'rdp' }}
+        continue-on-error: ${{ inputs.acesso == 'ambos' }}
+        env:
+          ANYDESK_PASSWORD: ${{ secrets.ANYDESK_PASSWORD }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          $password = $env:ANYDESK_PASSWORD
+          $gerada = $false
+
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            # Em repositorio publico o log e publico: nao imprimimos senha gerada
+            if ($env:REPO_PRIVATE -eq 'false') {
+              throw "Repositorio publico: crie o secret ANYDESK_PASSWORD (os logs sao publicos e mostrariam a senha)."
+            }
+            # 16 caracteres, sem os confusos (I, l, O, 0, 1)
+            $alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'.ToCharArray()
+            $bytes = New-Object byte[] 16
+            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
+            $password = -join ($bytes | ForEach-Object { $alfabeto[$_ % $alfabeto.Length] })
+            $gerada = $true
+          }
+
+          $dir = "C:\AnyDesk"
+          $exe = "$env:TEMP\AnyDesk.exe"
+          Invoke-WebRequest -Uri "https://download.anydesk.com/AnyDesk.exe" -OutFile $exe -ErrorAction Stop
+          Start-Process $exe -ArgumentList "--install $dir --start-with-win --silent" -Wait
+          $any = "$dir\AnyDesk.exe"
+
+          # O ID so existe depois que o servico do AnyDesk termina de subir
+          $id = $null
+          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
+            Start-Sleep -Seconds 5
+            $t = (& $any --get-id | Out-String).Trim()
+            if ($t -match '^\d{6,}$') { $id = $t }
+          }
+          if (-not $id) { throw "O AnyDesk nao gerou um ID." }
+
+          # Senha do acesso sem supervisao (e a que voce digita no AnyDesk do celular)
+          $password | & $any --set-password
+
+          Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_ID=$id"
+          Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_SENHA_GERADA=$gerada"
+          if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_PASS=$password" }
+          Write-Host "AnyDesk pronto. ID: $id"
+
+      - name: Acesso e diagnostico
         shell: powershell
         run: |
           $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          $usaRdp = $env:ACESSO -ne 'anydesk'
+          $usaAny = $env:ACESSO -ne 'rdp'
+          $rdpOk = $usaRdp -and -not [string]::IsNullOrWhiteSpace($env:TAILSCALE_IP)
+          $anyOk = $usaAny -and -not [string]::IsNullOrWhiteSpace($env:ANYDESK_ID)
+
+          if (-not $rdpOk -and -not $anyOk) { throw "Nenhum acesso ficou disponivel. Veja os passos anteriores." }
 
           Write-Host ""
-          Write-Host "=============== ACESSO (Windows App) ==============="
-          Write-Host "Endereco: $env:TAILSCALE_IP"
-          Write-Host "Usuario:  Skyro"
-          if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
-          else { Write-Host "Senha:    a que voce colocou no secret RDP_PASSWORD" }
-          Write-Host "====================================================="
-          Write-Host "Depois de conectar, procure nas linhas novas do log a que comeca com >>> GARGALO"
+          if ($rdpOk) {
+            Write-Host "=============== ACESSO RDP (Windows App) ==============="
+            Write-Host "Endereco: $env:TAILSCALE_IP"
+            Write-Host "Usuario:  Skyro"
+            if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
+            else { Write-Host "Senha:    a que voce colocou no secret RDP_PASSWORD" }
+            Write-Host "========================================================"
+            Write-Host "Depois de conectar, procure nas linhas novas do log a que comeca com >>> GARGALO"
+          } elseif ($usaRdp) {
+            Write-Host "AVISO: o acesso RDP nao ficou disponivel (veja os passos do Tailscale)."
+          }
+          if ($anyOk) {
+            Write-Host "=============== ACESSO ANYDESK ==============="
+            Write-Host "ID:    $env:ANYDESK_ID"
+            if ($env:ANYDESK_SENHA_GERADA -eq 'True') { Write-Host "Senha: $env:ANYDESK_PASS" }
+            else { Write-Host "Senha: a que voce colocou no secret ANYDESK_PASSWORD" }
+            Write-Host "=============================================="
+          } elseif ($usaAny) {
+            Write-Host "AVISO: o AnyDesk nao ficou disponivel (veja o passo do AnyDesk)."
+          }
 
           # Contadores de desempenho do proprio RDP: dizem por que o video esta pulando quadros
           function Show-Rdp {
@@ -251,14 +340,21 @@ jobs:
             Write-Host "Nucleos: $cores | CPU em uso (soma dos processos): $total%"
             $linhas | Sort-Object 'CPU%' -Descending | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
 
-            # Codec grafico do RDP (evento 162: "AVC Available: 1" = H.264 em uso)
-            $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 162 } -MaxEvents 1
-            if ($ev) { Write-Host "RDP grafico (evento 162): $($ev.Message)" }
+            if ($anyOk) {
+              if (Get-Process -Name AnyDesk) { Write-Host "AnyDesk: rodando | ID: $env:ANYDESK_ID" }
+              else { Write-Host "AnyDesk: NAO esta rodando" }
+            }
 
-            Show-Rdp
+            if ($rdpOk) {
+              # Codec grafico do RDP (evento 162: "AVC Available: 1" = H.264 em uso)
+              $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 162 } -MaxEvents 1
+              if ($ev) { Write-Host "RDP grafico (evento 162): $($ev.Message)" }
 
-            Write-Host "Tailscale (procure seu celular: direct = bom, relay = mais lento):"
-            & $ts status
+              Show-Rdp
+
+              Write-Host "Tailscale (procure seu celular: direct = bom, relay = mais lento):"
+              & $ts status
+            }
           }
 
           while ($true) {
