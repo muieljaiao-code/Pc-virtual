@@ -1,33 +1,22 @@
-# RDP-Turbo: Windows no GitHub Actions com acesso por RDP (via Tailscale) e/ou AnyDesk
-#
-# Secrets (Settings > Secrets and variables > Actions):
-#   TAILSCALE_AUTH_KEY -> obrigatorio quando acesso = rdp ou ambos
-#   RDP_PASSWORD       -> senha do usuario Skyro (obrigatorio em repositorio publico)
-#   ANYDESK_PASSWORD   -> senha do AnyDesk (obrigatorio em repositorio publico)
-# Em repositorio privado, se a senha nao existir, o workflow gera uma e mostra no log.
-
-name: RDP-Turbo
+name: RDP-e-Moonlight-120FPS-Turbo
 
 on:
   workflow_dispatch:
     inputs:
       sistema:
-        description: "Versao do Windows (a 2022 tem interface mais leve que a latest)"
+        description: "Tipo de maquina (windows-2022 = mais leve; self-hosted = seu PC/nuvem com GPU)"
         type: choice
         default: "windows-2022"
         options:
           - "windows-2022"
           - "windows-latest"
-      acesso:
-        description: "Como entrar na maquina (ambos = RDP e AnyDesk)"
-        type: choice
-        default: "ambos"
-        options:
-          - "ambos"
-          - "anydesk"
-          - "rdp"
+          - "self-hosted"
+      runner_custom:
+        description: "Opcional: nome de um runner com GPU (ex: windows-gpu-t4)"
+        type: string
+        default: ""
       resolucao:
-        description: "Resolucao da sessao RDP (menor = mais leve e menos travado)"
+        description: "Resolucao da sessao (menor = muito mais FPS na CPU ou GPU)"
         type: choice
         default: "832x468"
         options:
@@ -35,8 +24,16 @@ on:
           - "1024x576"
           - "960x540"
           - "832x468"
+      fps:
+        description: "Taxa de quadros alvo no Moonlight (120 FPS exige tela de 120Hz)"
+        type: choice
+        default: "120"
+        options:
+          - "120"
+          - "90"
+          - "60"
       desligar_antivirus:
-        description: "Desligar o antivirus em tempo real (libera CPU)"
+        description: "Desligar Defender em tempo real (libera CPU e elimina engasgos)"
         type: boolean
         default: true
 
@@ -44,320 +41,423 @@ permissions:
   contents: read
 
 env:
-  ACESSO: ${{ inputs.acesso }}
   RESOLUCAO: ${{ inputs.resolucao }}
+  TARGET_FPS: ${{ inputs.fps }}
   DESLIGAR_ANTIVIRUS: ${{ inputs.desligar_antivirus }}
 
 jobs:
-  rdp:
-    # So roda se foi voce (o dono do repositorio) que apertou o botao
+  turbo:
     if: github.actor == github.repository_owner
-    runs-on: ${{ inputs.sistema }}
-    timeout-minutes: 360   # 6h e o maximo que o GitHub permite
+    runs-on: ${{ inputs.runner_custom != '' && inputs.runner_custom || inputs.sistema }}
+    timeout-minutes: 360
 
     steps:
-      - name: Mostrar a maquina
+      - name: Detectar hardware e GPU
         run: |
           Write-Host "Sistema: $((Get-CimInstance Win32_OperatingSystem).Caption)"
           $cs = Get-CimInstance Win32_ComputerSystem
-          Write-Host "Maquina: $($cs.NumberOfLogicalProcessors) nucleos, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GB de RAM"
-          Get-CimInstance Win32_VideoController | ForEach-Object { Write-Host "Video: $($_.Name)" }
+          $cores = $cs.NumberOfLogicalProcessors
+          $ram = [math]::Round($cs.TotalPhysicalMemory / 1GB)
+          Write-Host "Hardware: $cores nucleos logicos, $ram GB de RAM"
 
-      - name: Configurar RDP
-        if: ${{ inputs.acesso != 'anydesk' }}
+          Add-Content -Path $env:GITHUB_ENV -Value "CPU_CORES=$cores"
+
+          $gpus = Get-CimInstance Win32_VideoController
+          $gpus | ForEach-Object { Write-Host "Video: $($_.Name) (Driver: $($_.DriverVersion))" }
+
+          $gpuReal = $gpus | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Intel.*(Arc|Iris|UHD|HD Graphics)' } | Select-Object -First 1
+
+          if ($gpuReal) {
+            Write-Host ">>> GPU DEDICADA ATIVA: $($gpuReal.Name) <<<"
+            Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=true"
+          } else {
+            Write-Host ">>> SEM GPU FISICA: Ativando Mesa3D llvmpipe Ultra-Performance <<<"
+            Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=false"
+          }
+
+      - name: Configurar OpenGL Ultra-FPS (GPU Nativa ou Mesa3D x64 + x86)
         run: |
-          # Liga o Remote Desktop
+          $ErrorActionPreference = 'Stop'
+
+          if ($env:TEM_GPU -eq 'true') {
+            Write-Host "Usando driver OpenGL nativo de hardware (GPU)."
+            [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", $null, "Machine")
+            [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", $null, "Machine")
+            [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", $null, "Machine")
+            exit 0
+          }
+
+          Write-Host "Baixando Mesa3D (pal1000/mesa-dist-win) para x64 e x86..."
+          $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $asset = $release.assets | Where-Object { $_.name -match "mesa3d-.*-release-msvc\.7z$" } | Select-Object -First 1
+          if (-not $asset) { throw "Release do Mesa3D nao encontrada." }
+
+          $archive = "$env:TEMP\mesa3d.7z"
+          $extractDir = "$env:TEMP\mesa3d"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z x $archive -o"$extractDir" -y | Out-Null
+
+          $sys32 = "$env:SystemRoot\System32"
+          if (-not (Test-Path "$sys32\opengl32.dll.bak")) {
+            takeown /f "$sys32\opengl32.dll" /a | Out-Null
+            icacls "$sys32\opengl32.dll" /grant "Administrators:F" | Out-Null
+            Rename-Item -Path "$sys32\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+          }
+          Copy-Item -Path "$extractDir\x64\*" -Destination $sys32 -Force
+
+          $syswow = "$env:SystemRoot\SysWOW64"
+          if ((Test-Path "$extractDir\x86") -and (Test-Path $syswow)) {
+            if (-not (Test-Path "$syswow\opengl32.dll.bak")) {
+              takeown /f "$syswow\opengl32.dll" /a | Out-Null
+              icacls "$syswow\opengl32.dll" /grant "Administrators:F" | Out-Null
+              Rename-Item -Path "$syswow\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+            }
+            Copy-Item -Path "$extractDir\x86\*" -Destination $syswow -Force
+          }
+
+          $threads = if ($env:CPU_CORES) { $env:CPU_CORES } else { "4" }
+          [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", "llvmpipe", "Machine")
+          [Environment]::SetEnvironmentVariable("LP_NUM_THREADS", "$threads", "Machine")
+          [Environment]::SetEnvironmentVariable("LP_PERF", "no_mipmap,no_linear,no_mip_linear,no_tex", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_NO_ERROR", "1", "Machine")
+          [Environment]::SetEnvironmentVariable("vblank_mode", "0", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", "4.5", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", "450", "Machine")
+
+          Remove-Item $archive, $extractDir -Recurse -Force
+          Write-Host "Mesa3D (x64 + x86) configurado com $threads threads e VSync desligado!"
+
+      - name: Instalar Monitor Virtual 120Hz (Virtual Display Driver)
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Instalando driver de monitor virtual para liberar $env:TARGET_FPS FPS..."
+
+          $vddRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $vddAsset = $vddRel.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1
+
+          if ($vddAsset) {
+            $vddZip = "$env:TEMP\vdd.zip"
+            $vddDir = "C:\VirtualDisplay"
+            Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddZip
+            Expand-Archive -Path $vddZip -DestinationPath $vddDir -Force
+
+            $partes = $env:RESOLUCAO -split 'x'
+            $w = $partes[0]
+            $h = $partes[1]
+            $hz = $env:TARGET_FPS
+
+            $xmlPath = Get-ChildItem -Path $vddDir -Filter "vdd_settings.xml" -Recurse | Select-Object -First 1
+            if ($xmlPath) {
+              $xmlContent = @"
+          <?xml version="1.0" encoding="utf-8"?>
+          <vdd_settings>
+            <monitors>
+              <count>1</count>
+            </monitors>
+            <resolutions>
+              <resolution>
+                <width>$w</width>
+                <height>$h</height>
+                <refresh_rate>$hz</refresh_rate>
+              </resolution>
+              <resolution>
+                <width>1280</width>
+                <height>720</height>
+                <refresh_rate>$hz</refresh_rate>
+              </resolution>
+            </resolutions>
+          </vdd_settings>
+          "@
+              Set-Content -Path $xmlPath.FullName -Value $xmlContent -Encoding UTF8
+            }
+
+            $cer = Get-ChildItem -Path $vddDir -Filter "*.cer" -Recurse | Select-Object -First 1
+            if ($cer) { certutil -addstore -f "Root" $cer.FullName | Out-Null; certutil -addstore -f "TrustedPublisher" $cer.FullName | Out-Null }
+
+            $inf = Get-ChildItem -Path $vddDir -Filter "*.inf" -Recurse | Select-Object -First 1
+            if ($inf) {
+              pnputil /add-driver $inf.FullName /install | Out-Null
+              Write-Host "Monitor virtual instalado ($($w)x$($h) @ $($hz)Hz)!"
+            }
+            Remove-Item $vddZip -Force
+          } else {
+            Write-Host "Aviso: Pacote ZIP do Virtual Display Driver nao encontrado."
+          }
+
+      - name: Configurar RDP (Windows App - ate 60 FPS)
+        run: |
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
 
           $rdp = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
-          # NLA continua desligada (como no seu original)
           Set-ItemProperty -Path $rdp -Name "UserAuthentication" -Value 0 -Force
-          # 1 = modo padrao do Windows (TLS). Se o Windows App nao conectar, troque por 0
           Set-ItemProperty -Path $rdp -Name "SecurityLayer" -Value 1 -Force
 
-          # Firewall: so a rede Tailscale entra, em TCP e UDP
+          # Destrava o limite de 30 FPS do RDP para 60 FPS
+          $dwm = 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations'
+          New-ItemProperty -Path $dwm -Name "DWMFRAMEINTERVAL" -Value 15 -PropertyType DWord -Force | Out-Null
+
+          # Firewall RDP apenas na rede Tailscale
           New-NetFirewallRule -DisplayName "RDP-Tailscale-TCP" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           New-NetFirewallRule -DisplayName "RDP-Tailscale-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          Write-Host "RDP (Windows App) configurado para ate 60 FPS!"
 
-      - name: Otimizar desempenho
+      - name: Instalar e configurar Sunshine (Moonlight - ate 120 FPS)
         run: |
-          # Nenhum destes ajustes e critico: se algum falhar, o job continua
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
+          Write-Host "Instalando Sunshine..."
 
-          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
-          if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
+          $sunRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $sunAsset = $sunRel.assets | Where-Object { $_.name -match "sunshine-windows-installer\.exe$" } | Select-Object -First 1
+          if (-not $sunAsset) { throw "Instalador do Sunshine nao encontrado." }
 
-          # Limita a resolucao da sessao RDP (menos pixels = menos CPU, menos rede e menos trabalho pro celular)
-          $res = if ($env:RESOLUCAO) { $env:RESOLUCAO } else { "960x540" }
-          $partes = $res -split 'x'
-          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$partes[0]) -Type DWord
-          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$partes[1]) -Type DWord
-          Write-Host "Resolucao maxima da sessao: $res"
-
-          # Nao abre o Server Manager no login
-          $sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
-          if (-not (Test-Path $sm)) { New-Item -Path $sm -Force | Out-Null }
-          Set-ItemProperty -Path $sm -Name "DoNotOpenServerManagerAtLogon" -Value 1 -Type DWord
-
-          # Antivirus em tempo real: gasta CPU o tempo todo numa maquina de 2 a 4 nucleos.
-          # A maquina e descartavel, mas nao baixe nem abra coisas suspeitas nela.
-          if ($env:DESLIGAR_ANTIVIRUS -eq 'true') {
-            powershell.exe -NoProfile -Command 'Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true'
-            if ($LASTEXITCODE -eq 0) { Write-Host "Antivirus em tempo real desligado." }
-            else { Write-Host "Nao foi possivel desligar o antivirus (segue assim mesmo)." }
-          }
-
-          # Para servicos que nao servem pra nada aqui
-          foreach ($n in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker') {
-            if (Get-Service -Name $n -ErrorAction SilentlyContinue) {
-              try {
-                Stop-Service -Name $n -Force -ErrorAction Stop
-                Set-Service -Name $n -StartupType Disabled -ErrorAction Stop
-                Write-Host "Servico parado: $n"
-              } catch { Write-Host "Nao parou $n : $($_.Exception.Message)" }
+          $installer = "$env:TEMP\sunshine-installer.exe"
+          Invoke-WebRequest -Uri $sunAsset.browser_download_url -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+Use o código com cuidado.
+Remove-Item $installer -Force
+$sunExe = "C:\Program Files\Sunshine\sunshine.exe"
+if (-not (Test-Path $sunExe)) {
+$sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+}
+if (-not $sunExe) { throw "sunshine.exe nao encontrado apos instalacao." }
+$sunDir = Split-Path $sunExe -Parent
+$configDir = "$sunDir\config"
+New-Item -Path $configDir -ItemType Directory -Force | Out-Null
+$encoder = if ($env:TEM_GPU -eq 'true') { "nvenc" } else { "software" }
+$sunConf = @"
+origin_web_ui_allowed = wan
+fps = [$env:TARGET_FPS]
+resolutions = [$env:RESOLUCAO, 1280x720]
+encoder = $encoder
+sw_preset = superfast
+sw_tune = zerolatency
+min_threads = $env:CPU_CORES
+channels = 2
+"@
+Set-Content -Path "$configDir\sunshine.conf" -Value $sunConf -Encoding ASCII
+$sunPass = "Skyro120fps!"
+& $sunExe --creds Skyro $sunPass | Out-Null
+New-NetFirewallRule -DisplayName "Sunshine-Tailscale-TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+New-NetFirewallRule -DisplayName "Sunshine-Tailscale-UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+Add-Content -Path $env:GITHUB_ENV -Value "SUNSHINE_EXE=$sunExe"
+Add-Content -Path $env:GITHUB_ENV -Value "SUNSHINE_PASS=$sunPass"
+Write-Host "Sunshine configurado ($encoder @ $env:TARGET_FPS FPS)!"
+- name: Criar usuario e configurar Auto-Logon
+env:
+RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+REPO_PRIVATE: ${{ github.event.repository.private }}
+run: |
+$password = $env:RDP_PASSWORD
+$gerada = $false
+if ([string]::IsNullOrWhiteSpace($password)) {
+if ($env:REPO_PRIVATE -eq 'false') {
+throw "Repositorio publico: crie o secret RDP_PASSWORD."
+}
+$upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray()
+$lower = 'abcdefghijkmnpqrstuvwxyz'.ToCharArray()
+$digit = '23456789'.ToCharArray()
+$chars = @()
+$chars += $upper | Get-Random -Count 5
+$chars += $lower | Get-Random -Count 5
+$chars += $digit | Get-Random -Count 4
+$password = -join ($chars | Sort-Object { Get-Random })
+$gerada = $true
+}
+$secure = ConvertTo-SecureString $password -AsPlainText -Force
+New-LocalUser -Name "Skyro" -Password $secure -AccountNeverExpires -PasswordNeverExpires | Out-Null
+Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
+Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
+# Auto-Logon para manter sessao grafica ativa (necessario para o Sunshine)
+$winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+Set-ItemProperty -Path $winlogon -Name "AutoAdminLogon" -Value "1" -Type String
+Set-ItemProperty -Path $winlogon -Name "DefaultUserName" -Value "Skyro" -Type String
+Set-ItemProperty -Path $winlogon -Name "DefaultPassword" -Value $password -Type String
+Add-Content -Path $env:GITHUB_ENV -Value "SENHA_GERADA=$gerada"
+if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password" }
+- name: Otimizar Windows para jogos e latencia minima
+run: |
+$ErrorActionPreference = 'Continue'
+# Politicas graficas do Terminal Services (RDP)
+$ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
+$res = if ($env:RESOLUCAO) { $env:RESOLUCAO } else { "832x468" }
+$partes = $res -split 'x'
+Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$partes[0]) -Type DWord
+Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$partes[1]) -Type DWord
+Set-ItemProperty -Path $ts -Name "bEnumerateHWBeforeSW" -Value 1 -Type DWord
+Set-ItemProperty -Path $ts -Name "AVC444ModePreferred" -Value 1 -Type DWord
+Set-ItemProperty -Path $ts -Name "AVCHardwareEncodePreferred" -Value 1 -Type DWord
+Set-ItemProperty -Path $ts -Name "VGAutodetect" -Value 1 -Type DWord
+Set-ItemProperty -Path $ts -Name "VisualExperiencePolicy" -Value 1 -Type DWord
+Set-ItemProperty -Path $ts -Name "GraphicsProfile" -Value 2 -Type DWord
+# Prioridade extrema de CPU e GPU para jogos (MMCSS)
+$mmcss = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+if (Test-Path $mmcss) {
+Set-ItemProperty -Path $mmcss -Name "SystemResponsiveness" -Value 0 -Type DWord
+Set-ItemProperty -Path $mmcss -Name "NetworkThrottlingIndex" -Value 0xffffffff -Type DWord
+}
+$games = "$mmcss\Tasks\Games"
+if (-not (Test-Path $games)) { New-Item -Path $games -Force | Out-Null }
+Set-ItemProperty -Path $games -Name "GPU Priority" -Value 8 -Type DWord
+Set-ItemProperty -Path $games -Name "Priority" -Value 6 -Type DWord
+Set-ItemProperty -Path $games -Name "Scheduling Category" -Value "High" -Type String
+Set-ItemProperty -Path $games -Name "SFIO Priority" -Value "High" -Type String
+# Desativa animacoes de janela
+$perf = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\VisualEffects'
+if (-not (Test-Path $perf)) { New-Item -Path $perf -Force | Out-Null }
+Set-ItemProperty -Path $perf -Name "VisualFXSetting" -Value 2 -Type DWord
+# Nao abre Server Manager
+$sm = 'HKLM:\SOFTWARE\Microsoft\ServerManager'
+if (-not (Test-Path $sm)) { New-Item -Path $sm -Force | Out-Null }
+Set-ItemProperty -Path $sm -Name "DoNotOpenServerManagerAtLogon" -Value 1 -Type DWord
+# Desliga Defender em tempo real
+if ($env:DESLIGAR_ANTIVIRUS -eq 'true') {
+powershell.exe -NoProfile -Command 'Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true'
+}
+# Para servicos desnecessarios
+foreach ($n in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker', 'wuauserv', 'BITS') {
+if (Get-Service -Name $n -ErrorAction SilentlyContinue) {
+try {
+Stop-Service -Name $n -Force -ErrorAction Stop
+Set-Service -Name $n -StartupType Disabled -ErrorAction Stop
+} catch {}
+}
+}
+# Audio ativo (RDP + Sunshine)
+try {
+Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction Stop
+Start-Service -Name Audiosrv -ErrorAction Stop
+} catch {}
+# Plano de energia Desempenho Maximo
+$ult = powercfg -duplicatescheme e9a42b02-d5df-448d-aa00-03f14749eb61 2>$null
+if ($ult -match '([a-f0-9-]{36})') {
+powercfg /setactive $matches[1]
+} else {
+powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+}
+# Reinicia RDP e inicia Sunshine
+Restart-Service -Name TermService -Force
+if (Get-Service -Name "SunshineService" -ErrorAction SilentlyContinue) {
+Start-Service -Name "SunshineService"
+} else {
+Start-Process -FilePath $env:SUNSHINE_EXE -WindowStyle Hidden
+}
+exit 0
+- name: Instalar Tailscale
+run: |
+$msi = "$env:TEMP\tailscale.msi"
+$urls = @(
+"tailscale.com",
+"tailscale.com"
+)
+foreach ($u in $urls) {
+try {
+Invoke-WebRequest -Uri $u -OutFile $msi -ErrorAction Stop
+break
+} catch { Write-Host "Falhou o download: $u" }
+}
+if (-not (Test-Path $msi)) { throw "Nao foi possivel baixar o Tailscale." }
+Start-Process msiexec.exe -ArgumentList "/i", ""$msi"", "/quiet", "/norestart" -Wait
+Remove-Item $msi -Force
+- name: Conectar ao Tailscale
+env:
+TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+run: |
+$ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+& $ts up --authkey=$env:TS_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID --accept-dns=false
+$ip = $null
+for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
+$ip = (& $ts ip -4 2>$null | Select-Object -First 1)
+if (-not $ip) { Start-Sleep -Seconds 5 }
+}
+if (-not $ip) { throw "Tailscale nao recebeu IP. Confira o secret TAILSCALE_AUTH_KEY." }
+Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip"
+& $ts netcheck
+exit 0
+- name: Acesso (Windows App + Moonlight) e diagnostico
+shell: powershell
+run: |
+$ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
+Write-Host ""
+Write-Host "================ OPCAO 1: WINDOWS APP (RDP - 60 FPS) ================"
+Write-Host "Endereco: $env:TAILSCALE_IP"
+Write-Host "Usuario:  Skyro"
+if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
+else { Write-Host "Senha:    a do secret RDP_PASSWORD" }
+Write-Host ""
+Write-Host "================ OPCAO 2: MOONLIGHT ($env:TARGET_FPS FPS) ================"
+Write-Host "1. Adicione o IP no app Moonlight: $env:TAILSCALE_IP"
+Write-Host "2. Abra no navegador para parear o PIN: https://$($env:TAILSCALE_IP):47990"
+Write-Host "   Usuario Sunshine: Skyro | Senha Sunshine: $env:SUNSHINE_PASS"
+Write-Host "---------------------------------------------------------------------"
+Write-Host "GPU Dedicada: $env:TEM_GPU | Threads Mesa3D: $env:CPU_CORES"
+Write-Host "====================================================================="
+function Show-Rdp {
+$caminhos = @()
+foreach ($nome in 'RemoteFX Graphics', 'RemoteFX Network') {
+$set = Get-Counter -ListSet $nome -ErrorAction SilentlyContinue
+if ($set) {
+$caminhos += $set.PathsWithInstances | Where-Object { $_ -match 'Skipped|Output Frames|Average Encoding Time|Current TCP RTT|Current UDP RTT' }
+}
+}
+if (-not $caminhos) { return }
+$amostras = @(Get-Counter -Counter $caminhos -SampleInterval 2 -MaxSamples 2 -ErrorAction Stop)
+$v = @{}
+foreach ($s in $amostras[-1].CounterSamples) { $v[$s.Path.ToLower()] = $s.CookedValue }
+function Maior($padrao) {
+$m = 0
+foreach ($k in $v.Keys) { if ($k -match $padrao -and $v[$k] -gt $m) { $m = $v[$k] } }
+return [math]::Round($m, 1)
+}
+$srv = Maior 'insufficient server'
+$rede = Maior 'insufficient network'
+$cel = Maior 'insufficient client'
+Write-Host "RDP: $(Maior 'output frames') FPS | codificacao: $(Maior 'average encoding time') ms | pulados -> srv:$srv rede:$rede cel:$cel"
+}
+function Show-Diag {
+$ErrorActionPreference = 'SilentlyContinue'
+Write-Host ""
+Write-Host "----- $(Get-Date -Format 'HH:mm:ss') -----"
+$cores = [Environment]::ProcessorCount
+$antes = @{}
+Get-Process | ForEach-Object { if ($null -ne $.CPU) { $antes[$.Id] = $.CPU } }
+Start-Sleep -Seconds 3
+$linhas = Get-Process | ForEach-Object {
+if ($null -ne $.CPU -and $antes.ContainsKey($.Id)) {
+[pscustomobject]@{ Processo = $.ProcessName; 'CPU%' = [math]::Round((($.CPU - $antes[$.Id]) / 3 / $cores) * 100, 1) }
+}
+}
+$total = [math]::Round(($linhas | Measure-Object -Property 'CPU%' -Sum).Sum, 1)
+Write-Host "Nucleos: $cores | CPU total: $total%"
+$linhas | Sort-Object 'CPU%' -Descending | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
+if ($env:TEM_GPU -eq 'true' -and
+$cores = [Environment]::ProcessorCount
+          $antes = @{}
+          Get-Process | ForEach-Object { if ($null -ne $_.CPU) { $antes[$_.Id] = $_.CPU } }
+          Start-Sleep -Seconds 3
+          $linhas = Get-Process | ForEach-Object {
+            if ($null -ne $_.CPU -and $antes.ContainsKey($_.Id)) {
+              [pscustomobject]@{ Processo = $_.ProcessName; 'CPU%' = [math]::Round((($_.CPU - $antes[$_.Id]) / 3 / $cores) * 100, 1) }
             }
           }
+          $total = [math]::Round(($linhas | Measure-Object -Property 'CPU%' -Sum).Sum, 1)
+          Write-Host "Nucleos: $cores | CPU total: $total%"
+          $linhas | Sort-Object 'CPU%' -Descending | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
 
-          # Liga o servico de audio (vem desligado no Windows Server) para o som funcionar no RDP
-          try {
-            Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction Stop
-            Start-Service -Name Audiosrv -ErrorAction Stop
-          } catch { Write-Host "Audio nao iniciou: $($_.Exception.Message)" }
-
-          # Plano de energia de alto desempenho
-          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
-
-          # Reinicia o servico de RDP para aplicar tudo
-          Restart-Service -Name TermService -Force
-          exit 0
-
-      - name: Criar usuario
-        if: ${{ inputs.acesso != 'anydesk' }}
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          $password = $env:RDP_PASSWORD
-          $gerada = $false
-
-          if ([string]::IsNullOrWhiteSpace($password)) {
-            # Em repositorio publico o log e publico: nao imprimimos senha gerada
-            if ($env:REPO_PRIVATE -eq 'false') {
-              throw "Repositorio publico: crie o secret RDP_PASSWORD (os logs sao publicos e mostrariam a senha)."
-            }
-            # Senha so com letras e numeros, sem caracteres confusos (I, l, O, 0, 1), facil de digitar no celular
-            $upper = 'ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray()
-            $lower = 'abcdefghijkmnpqrstuvwxyz'.ToCharArray()
-            $digit = '23456789'.ToCharArray()
-            $chars = @()
-            $chars += $upper | Get-Random -Count 5
-            $chars += $lower | Get-Random -Count 5
-            $chars += $digit | Get-Random -Count 4
-            $password = -join ($chars | Sort-Object { Get-Random })
-            $gerada = $true
+          if ($env:TEM_GPU -eq 'true' -and (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {
+            Write-Host "GPU NVIDIA:"
+            nvidia-smi --query-gpu=utilization.gpu,utilization.memory,temperature.gpu --format=csv,noheader
           }
 
-          $secure = ConvertTo-SecureString $password -AsPlainText -Force
-          New-LocalUser -Name "Skyro" -Password $secure -AccountNeverExpires -PasswordNeverExpires | Out-Null
-          Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
+          $sunProc = Get-Process -Name "sunshine" -ErrorAction SilentlyContinue
+          if ($sunProc) { Write-Host "Sunshine: ATIVO (PID $($sunProc.Id))" }
+          else { Write-Host "Sunshine: PARADO (reiniciando...)"; Start-Service -Name "SunshineService" -ErrorAction SilentlyContinue }
 
-          Add-Content -Path $env:GITHUB_ENV -Value "SENHA_GERADA=$gerada"
-          if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "RDP_PASS=$password" }
+          Show-Rdp
+          & $ts status
+        }
 
-      # Em "ambos", se o Tailscale falhar o AnyDesk ainda funciona (e vice-versa)
-      - name: Instalar Tailscale
-        if: ${{ inputs.acesso != 'anydesk' }}
-        continue-on-error: ${{ inputs.acesso == 'ambos' }}
-        run: |
-          $msi = "$env:TEMP\tailscale.msi"
-          $urls = @(
-            "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi",
-            "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          )
-          foreach ($u in $urls) {
-            try {
-              Invoke-WebRequest -Uri $u -OutFile $msi -ErrorAction Stop
-              break
-            } catch { Write-Host "Falhou o download: $u" }
-          }
-          if (-not (Test-Path $msi)) { throw "Nao foi possivel baixar o Tailscale." }
-
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
-          Remove-Item $msi -Force
-
-      - name: Conectar ao Tailscale
-        if: ${{ inputs.acesso != 'anydesk' }}
-        continue-on-error: ${{ inputs.acesso == 'ambos' }}
-        env:
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $ts up --authkey=$env:TS_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID --accept-dns=false
-
-          $ip = $null
-          for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
-            $ip = (& $ts ip -4 2>$null | Select-Object -First 1)
-            if (-not $ip) { Start-Sleep -Seconds 5 }
-          }
-          if (-not $ip) { throw "Tailscale nao recebeu IP. Confira o secret TAILSCALE_AUTH_KEY." }
-          Add-Content -Path $env:GITHUB_ENV -Value "TAILSCALE_IP=$ip"
-
-          # Procure "UDP: true" na saida abaixo. Se for false, a conexao tende a passar por relay e fica mais lenta.
-          & $ts netcheck
-          exit 0
-
-      - name: Instalar AnyDesk
-        if: ${{ inputs.acesso != 'rdp' }}
-        continue-on-error: ${{ inputs.acesso == 'ambos' }}
-        env:
-          ANYDESK_PASSWORD: ${{ secrets.ANYDESK_PASSWORD }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
-        run: |
-          $password = $env:ANYDESK_PASSWORD
-          $gerada = $false
-
-          if ([string]::IsNullOrWhiteSpace($password)) {
-            # Em repositorio publico o log e publico: nao imprimimos senha gerada
-            if ($env:REPO_PRIVATE -eq 'false') {
-              throw "Repositorio publico: crie o secret ANYDESK_PASSWORD (os logs sao publicos e mostrariam a senha)."
-            }
-            # 16 caracteres, sem os confusos (I, l, O, 0, 1)
-            $alfabeto = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnpqrstuvwxyz23456789'.ToCharArray()
-            $bytes = New-Object byte[] 16
-            [System.Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($bytes)
-            $password = -join ($bytes | ForEach-Object { $alfabeto[$_ % $alfabeto.Length] })
-            $gerada = $true
-          }
-
-          $dir = "C:\AnyDesk"
-          $exe = "$env:TEMP\AnyDesk.exe"
-          Invoke-WebRequest -Uri "https://download.anydesk.com/AnyDesk.exe" -OutFile $exe -ErrorAction Stop
-          Start-Process $exe -ArgumentList "--install $dir --start-with-win --silent" -Wait
-          $any = "$dir\AnyDesk.exe"
-
-          # O ID so existe depois que o servico do AnyDesk termina de subir
-          $id = $null
-          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
-            Start-Sleep -Seconds 5
-            $t = (& $any --get-id | Out-String).Trim()
-            if ($t -match '^\d{6,}$') { $id = $t }
-          }
-          if (-not $id) { throw "O AnyDesk nao gerou um ID." }
-
-          # Senha do acesso sem supervisao (e a que voce digita no AnyDesk do celular)
-          $password | & $any --set-password
-
-          Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_ID=$id"
-          Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_SENHA_GERADA=$gerada"
-          if ($gerada) { Add-Content -Path $env:GITHUB_ENV -Value "ANYDESK_PASS=$password" }
-          Write-Host "AnyDesk pronto. ID: $id"
-
-      - name: Acesso e diagnostico
-        shell: powershell
-        run: |
-          $ts = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          $usaRdp = $env:ACESSO -ne 'anydesk'
-          $usaAny = $env:ACESSO -ne 'rdp'
-          $rdpOk = $usaRdp -and -not [string]::IsNullOrWhiteSpace($env:TAILSCALE_IP)
-          $anyOk = $usaAny -and -not [string]::IsNullOrWhiteSpace($env:ANYDESK_ID)
-
-          if (-not $rdpOk -and -not $anyOk) { throw "Nenhum acesso ficou disponivel. Veja os passos anteriores." }
-
-          Write-Host ""
-          if ($rdpOk) {
-            Write-Host "=============== ACESSO RDP (Windows App) ==============="
-            Write-Host "Endereco: $env:TAILSCALE_IP"
-            Write-Host "Usuario:  Skyro"
-            if ($env:SENHA_GERADA -eq 'True') { Write-Host "Senha:    $env:RDP_PASS" }
-            else { Write-Host "Senha:    a que voce colocou no secret RDP_PASSWORD" }
-            Write-Host "========================================================"
-            Write-Host "Depois de conectar, procure nas linhas novas do log a que comeca com >>> GARGALO"
-          } elseif ($usaRdp) {
-            Write-Host "AVISO: o acesso RDP nao ficou disponivel (veja os passos do Tailscale)."
-          }
-          if ($anyOk) {
-            Write-Host "=============== ACESSO ANYDESK ==============="
-            Write-Host "ID:    $env:ANYDESK_ID"
-            if ($env:ANYDESK_SENHA_GERADA -eq 'True') { Write-Host "Senha: $env:ANYDESK_PASS" }
-            else { Write-Host "Senha: a que voce colocou no secret ANYDESK_PASSWORD" }
-            Write-Host "=============================================="
-          } elseif ($usaAny) {
-            Write-Host "AVISO: o AnyDesk nao ficou disponivel (veja o passo do AnyDesk)."
-          }
-
-          # Contadores de desempenho do proprio RDP: dizem por que o video esta pulando quadros
-          function Show-Rdp {
-            $caminhos = @()
-            foreach ($nome in 'RemoteFX Graphics', 'RemoteFX Network') {
-              $set = Get-Counter -ListSet $nome -ErrorAction SilentlyContinue
-              if ($set) {
-                $caminhos += $set.PathsWithInstances | Where-Object { $_ -match 'Skipped|Output Frames|Average Encoding Time|Current TCP RTT|Current UDP RTT' }
-              }
-            }
-            if (-not $caminhos) { Write-Host "RDP: ninguem conectado ainda (ou contadores indisponiveis)."; return }
-
-            $amostras = @(Get-Counter -Counter $caminhos -SampleInterval 2 -MaxSamples 2 -ErrorAction Stop)
-            $v = @{}
-            foreach ($s in $amostras[-1].CounterSamples) { $v[$s.Path.ToLower()] = $s.CookedValue }
-
-            function Maior($padrao) {
-              $m = 0
-              foreach ($k in $v.Keys) { if ($k -match $padrao -and $v[$k] -gt $m) { $m = $v[$k] } }
-              return [math]::Round($m, 1)
-            }
-
-            $srv = Maior 'insufficient server'
-            $rede = Maior 'insufficient network'
-            $cel = Maior 'insufficient client'
-            Write-Host "RDP: quadros/s enviados: $(Maior 'output frames') | tempo medio de codificacao: $(Maior 'average encoding time')"
-            Write-Host "RDP: quadros pulados/s -> servidor: $srv | rede: $rede | celular: $cel"
-            Write-Host "RDP: latencia TCP: $(Maior 'current tcp rtt') ms | latencia UDP: $(Maior 'current udp rtt') ms (0 = sem UDP)"
-
-            $m = [math]::Max($srv, [math]::Max($rede, $cel))
-            if ($m -lt 1) { Write-Host ">>> GARGALO: nenhum agora (quase nenhum quadro pulado)" }
-            elseif ($m -eq $srv) { Write-Host ">>> GARGALO: SERVIDOR (CPU do runner)" }
-            elseif ($m -eq $rede) { Write-Host ">>> GARGALO: REDE (internet / Tailscale)" }
-            else { Write-Host ">>> GARGALO: CELULAR (decodificacao no app)" }
-          }
-
-          function Show-Diag {
-            $ErrorActionPreference = 'SilentlyContinue'
-            Write-Host ""
-            Write-Host "----- $(Get-Date -Format 'HH:mm:ss') -----"
-
-            # CPU por processo (amostra de 3 segundos)
-            $cores = [Environment]::ProcessorCount
-            $antes = @{}
-            Get-Process | ForEach-Object { if ($null -ne $_.CPU) { $antes[$_.Id] = $_.CPU } }
-            Start-Sleep -Seconds 3
-            $linhas = Get-Process | ForEach-Object {
-              if ($null -ne $_.CPU -and $antes.ContainsKey($_.Id)) {
-                [pscustomobject]@{ Processo = $_.ProcessName; 'CPU%' = [math]::Round((($_.CPU - $antes[$_.Id]) / 3 / $cores) * 100, 1) }
-              }
-            }
-            $total = [math]::Round(($linhas | Measure-Object -Property 'CPU%' -Sum).Sum, 1)
-            Write-Host "Nucleos: $cores | CPU em uso (soma dos processos): $total%"
-            $linhas | Sort-Object 'CPU%' -Descending | Select-Object -First 5 | Format-Table -AutoSize | Out-String | Write-Host
-
-            if ($anyOk) {
-              if (Get-Process -Name AnyDesk) { Write-Host "AnyDesk: rodando | ID: $env:ANYDESK_ID" }
-              else { Write-Host "AnyDesk: NAO esta rodando" }
-            }
-
-            if ($rdpOk) {
-              # Codec grafico do RDP (evento 162: "AVC Available: 1" = H.264 em uso)
-              $ev = Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational'; Id = 162 } -MaxEvents 1
-              if ($ev) { Write-Host "RDP grafico (evento 162): $($ev.Message)" }
-
-              Show-Rdp
-
-              Write-Host "Tailscale (procure seu celular: direct = bom, relay = mais lento):"
-              & $ts status
-            }
-          }
-
-          while ($true) {
-            try { Show-Diag } catch { Write-Host "Diagnostico falhou: $($_.Exception.Message)" }
-            Start-Sleep -Seconds 55
-          }
+        while ($true) {
+          try { Show-Diag } catch { Write-Host "Diagnostico falhou: $($_.Exception.Message)" }
+          Start-Sleep -Seconds 55
+        }
