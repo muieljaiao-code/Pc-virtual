@@ -70,30 +70,46 @@ jobs:
             [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", $null, "Machine")
             exit 0
           }
-          $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-          $asset = $release.assets | Where-Object { $_.name -match "mesa3d-.*-msvc\.7z$" } | Select-Object -First 1
-          if (-not $asset) { $asset = $release.assets | Where-Object { $_.name -match "\.7z$" } | Select-Object -First 1 }
-          if (-not $asset) { throw "Nenhum pacote .7z do Mesa3D encontrado." }
-          Write-Host "Baixando Mesa3D: $($asset.name)"
           $archive = "$env:TEMP\mesa3d.7z"
           $extractDir = "$env:TEMP\mesa3d"
-          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
-          7z x $archive -o"$extractDir" -y | Out-Null
-          $sys32 = "$env:SystemRoot\System32"
-          if (-not (Test-Path "$sys32\opengl32.dll.bak")) {
-            takeown /f "$sys32\opengl32.dll" /a | Out-Null
-            icacls "$sys32\opengl32.dll" /grant "Administrators:F" | Out-Null
-            Rename-Item -Path "$sys32\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+          $downloaded = $false
+          try {
+            $releases = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+            foreach ($r in $releases) {
+              $a = $r.assets | Where-Object { $_.name -match "\.7z$" } | Select-Object -First 1
+              if ($a) {
+                Write-Host "Baixando Mesa3D: $($a.name)"
+                Invoke-WebRequest -Uri $a.browser_download_url -OutFile $archive
+                $downloaded = $true
+                break
+              }
+            }
+          } catch {}
+          if (-not $downloaded) {
+            $fallbackUrl = "https://github.com"
+            Write-Host "Usando link direto Mesa3D 24.3.2..."
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $archive
           }
-          Copy-Item -Path "$extractDir\x64\*" -Destination $sys32 -Force
+          7z x $archive -o"$extractDir" -y | Out-Null
+          $x64Dir = (Get-ChildItem -Path $extractDir -Directory -Filter "x64" -Recurse | Select-Object -First 1).FullName
+          $x86Dir = (Get-ChildItem -Path $extractDir -Directory -Filter "x86" -Recurse | Select-Object -First 1).FullName
+          $sys32 = "$env:SystemRoot\System32"
+          if ($x64Dir) {
+            if (-not (Test-Path "$sys32\opengl32.dll.bak")) {
+              takeown /f "$sys32\opengl32.dll" /a | Out-Null
+              icacls "$sys32\opengl32.dll" /grant "Administrators:F" | Out-Null
+              Rename-Item -Path "$sys32\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+            }
+            Copy-Item -Path "$x64Dir\*" -Destination $sys32 -Force
+          }
           $syswow = "$env:SystemRoot\SysWOW64"
-          if ((Test-Path "$extractDir\x86") -and (Test-Path $syswow)) {
+          if ($x86Dir -and (Test-Path $syswow)) {
             if (-not (Test-Path "$syswow\opengl32.dll.bak")) {
               takeown /f "$syswow\opengl32.dll" /a | Out-Null
               icacls "$syswow\opengl32.dll" /grant "Administrators:F" | Out-Null
               Rename-Item -Path "$syswow\opengl32.dll" -NewName "opengl32.dll.bak" -Force
             }
-            Copy-Item -Path "$extractDir\x86\*" -Destination $syswow -Force
+            Copy-Item -Path "$x86Dir\*" -Destination $syswow -Force
           }
           $threads = if ($env:CPU_CORES) { $env:CPU_CORES } else { "4" }
           [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", "llvmpipe", "Machine")
@@ -104,22 +120,29 @@ jobs:
           [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", "4.5", "Machine")
           [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", "450", "Machine")
           Remove-Item $archive, $extractDir -Recurse -Force
+          Write-Host "Mesa3D instalado com sucesso!"
       - name: Instalar Monitor Virtual 120Hz
         run: |
           $ErrorActionPreference = 'Continue'
-          $vddRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-          $vddAsset = $vddRel.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1
-          if ($vddAsset) {
-            $vddZip = "$env:TEMP\vdd.zip"
-            $vddDir = "C:\VirtualDisplay"
-            Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddZip
-            Expand-Archive -Path $vddZip -DestinationPath $vddDir -Force
-            $cer = Get-ChildItem -Path $vddDir -Filter "*.cer" -Recurse | Select-Object -First 1
-            if ($cer) { certutil -addstore -f "Root" $cer.FullName | Out-Null; certutil -addstore -f "TrustedPublisher" $cer.FullName | Out-Null }
-            $inf = Get-ChildItem -Path $vddDir -Filter "*.inf" -Recurse | Select-Object -First 1
-            if ($inf) { pnputil /add-driver $inf.FullName /install | Out-Null }
-            Remove-Item $vddZip -Force
-          }
+          try {
+            $vddRels = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+            $vddAsset = $null
+            foreach ($r in $vddRels) {
+              $vddAsset = $r.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1
+              if ($vddAsset) { break }
+            }
+            if ($vddAsset) {
+              $vddZip = "$env:TEMP\vdd.zip"
+              $vddDir = "C:\VirtualDisplay"
+              Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddZip
+              Expand-Archive -Path $vddZip -DestinationPath $vddDir -Force
+              $cer = Get-ChildItem -Path $vddDir -Filter "*.cer" -Recurse | Select-Object -First 1
+              if ($cer) { certutil -addstore -f "Root" $cer.FullName | Out-Null; certutil -addstore -f "TrustedPublisher" $cer.FullName | Out-Null }
+              $inf = Get-ChildItem -Path $vddDir -Filter "*.inf" -Recurse | Select-Object -First 1
+              if ($inf) { pnputil /add-driver $inf.FullName /install | Out-Null }
+              Remove-Item $vddZip -Force
+            }
+          } catch { Write-Host "Aviso VDD: $($_.Exception.Message)" }
 
       - name: Configurar RDP e Sunshine
         run: |
@@ -132,12 +155,23 @@ jobs:
           New-NetFirewallRule -DisplayName "RDP-TS-TCP" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           New-NetFirewallRule -DisplayName "RDP-TS-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
 
-          $sunRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-          $sunAsset = $sunRel.assets | Where-Object { $_.name -match "windows.*\.exe$" } | Select-Object -First 1
-          if (-not $sunAsset) { throw "Instalador do Sunshine nao encontrado." }
-          Write-Host "Baixando Sunshine: $($sunAsset.name)"
           $installer = "$env:TEMP\sunshine-installer.exe"
-          Invoke-WebRequest -Uri $sunAsset.browser_download_url -OutFile $installer
+          $sunDown = $false
+          try {
+            $sunRels = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+            foreach ($r in $sunRels) {
+              $a = $r.assets | Where-Object { $_.name -match "windows.*\.exe$" } | Select-Object -First 1
+              if ($a) {
+                Write-Host "Baixando Sunshine: $($a.name)"
+                Invoke-WebRequest -Uri $a.browser_download_url -OutFile $installer
+                $sunDown = $true
+                break
+              }
+            }
+          } catch {}
+          if (-not $sunDown) {
+            Invoke-WebRequest -Uri "https://github.com" -OutFile $installer
+          }
           Start-Process -FilePath $installer -ArgumentList "/S" -Wait
           Remove-Item $installer -Force
 
