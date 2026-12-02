@@ -63,64 +63,6 @@ jobs:
           if ($gpuReal) { Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=true" }
           else { Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=false" }
 
-      - name: Configurar OpenGL Ultra-FPS
-        run: |
-          $ErrorActionPreference = 'Stop'
-          if ($env:TEM_GPU -eq 'true') {
-            [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", $null, "Machine")
-            exit 0
-          }
-          $archive = "$env:TEMP\mesa3d.7z"
-          $extractDir = "$env:TEMP\mesa3d"
-          $downloaded = $false
-          try {
-            $releases = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-            foreach ($r in $releases) {
-              $a = $r.assets | Where-Object { $_.name -match "\.7z$" } | Select-Object -First 1
-              if ($a) {
-                Write-Host "Baixando Mesa3D: $($a.name)"
-                Invoke-WebRequest -Uri $a.browser_download_url -OutFile $archive
-                $downloaded = $true
-                break
-              }
-            }
-          } catch {}
-          if (-not $downloaded) {
-            $fallbackUrl = "https://github.com"
-            Write-Host "Usando link direto Mesa3D 24.3.2..."
-            Invoke-WebRequest -Uri $fallbackUrl -OutFile $archive
-          }
-          7z x $archive -o"$extractDir" -y | Out-Null
-          $x64Dir = (Get-ChildItem -Path $extractDir -Directory -Filter "x64" -Recurse | Select-Object -First 1).FullName
-          $x86Dir = (Get-ChildItem -Path $extractDir -Directory -Filter "x86" -Recurse | Select-Object -First 1).FullName
-          $sys32 = "$env:SystemRoot\System32"
-          if ($x64Dir) {
-            if (-not (Test-Path "$sys32\opengl32.dll.bak")) {
-              takeown /f "$sys32\opengl32.dll" /a | Out-Null
-              icacls "$sys32\opengl32.dll" /grant "Administrators:F" | Out-Null
-              Rename-Item -Path "$sys32\opengl32.dll" -NewName "opengl32.dll.bak" -Force
-            }
-            Copy-Item -Path "$x64Dir\*" -Destination $sys32 -Force
-          }
-          $syswow = "$env:SystemRoot\SysWOW64"
-          if ($x86Dir -and (Test-Path $syswow)) {
-            if (-not (Test-Path "$syswow\opengl32.dll.bak")) {
-              takeown /f "$syswow\opengl32.dll" /a | Out-Null
-              icacls "$syswow\opengl32.dll" /grant "Administrators:F" | Out-Null
-              Rename-Item -Path "$syswow\opengl32.dll" -NewName "opengl32.dll.bak" -Force
-            }
-            Copy-Item -Path "$x86Dir\*" -Destination $syswow -Force
-          }
-          $threads = if ($env:CPU_CORES) { $env:CPU_CORES } else { "4" }
-          [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", "llvmpipe", "Machine")
-          [Environment]::SetEnvironmentVariable("LP_NUM_THREADS", "$threads", "Machine")
-          [Environment]::SetEnvironmentVariable("LP_PERF", "no_mipmap,no_linear,no_mip_linear,no_tex", "Machine")
-          [Environment]::SetEnvironmentVariable("MESA_NO_ERROR", "1", "Machine")
-          [Environment]::SetEnvironmentVariable("vblank_mode", "0", "Machine")
-          [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", "4.5", "Machine")
-          [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", "450", "Machine")
-          Remove-Item $archive, $extractDir -Recurse -Force
-          Write-Host "Mesa3D instalado com sucesso!"
       - name: Instalar Monitor Virtual 120Hz
         run: |
           $ErrorActionPreference = 'Continue'
@@ -143,8 +85,7 @@ jobs:
               Remove-Item $vddZip -Force
             }
           } catch { Write-Host "Aviso VDD: $($_.Exception.Message)" }
-
-      - name: Configurar RDP e Sunshine
+                - name: Configurar RDP e Sunshine
         run: |
           $ErrorActionPreference = 'Stop'
           Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
