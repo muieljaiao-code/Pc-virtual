@@ -71,7 +71,10 @@ jobs:
             exit 0
           }
           $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-          $asset = $release.assets | Where-Object { $_.name -match "mesa3d-.*-release-msvc\.7z$" } | Select-Object -First 1
+          $asset = $release.assets | Where-Object { $_.name -match "mesa3d-.*-msvc\.7z$" } | Select-Object -First 1
+          if (-not $asset) { $asset = $release.assets | Where-Object { $_.name -match "\.7z$" } | Select-Object -First 1 }
+          if (-not $asset) { throw "Nenhum pacote .7z do Mesa3D encontrado." }
+          Write-Host "Baixando Mesa3D: $($asset.name)"
           $archive = "$env:TEMP\mesa3d.7z"
           $extractDir = "$env:TEMP\mesa3d"
           Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
@@ -130,7 +133,9 @@ jobs:
           New-NetFirewallRule -DisplayName "RDP-TS-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
 
           $sunRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
-          $sunAsset = $sunRel.assets | Where-Object { $_.name -match "sunshine-windows-installer\.exe$" } | Select-Object -First 1
+          $sunAsset = $sunRel.assets | Where-Object { $_.name -match "windows.*\.exe$" } | Select-Object -First 1
+          if (-not $sunAsset) { throw "Instalador do Sunshine nao encontrado." }
+          Write-Host "Baixando Sunshine: $($sunAsset.name)"
           $installer = "$env:TEMP\sunshine-installer.exe"
           Invoke-WebRequest -Uri $sunAsset.browser_download_url -OutFile $installer
           Start-Process -FilePath $installer -ArgumentList "/S" -Wait
