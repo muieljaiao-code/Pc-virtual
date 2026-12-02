@@ -1,0 +1,224 @@
+name: RDP-e-Moonlight-120FPS-Turbo
+
+on:
+  workflow_dispatch:
+    inputs:
+      sistema:
+        description: "Tipo de maquina"
+        type: choice
+        default: "windows-2022"
+        options:
+          - "windows-2022"
+          - "windows-latest"
+          - "self-hosted"
+      runner_custom:
+        description: "Opcional: nome de runner com GPU"
+        type: string
+        default: ""
+      resolucao:
+        description: "Resolucao da sessao"
+        type: choice
+        default: "832x468"
+        options:
+          - "1280x720"
+          - "1024x576"
+          - "960x540"
+          - "832x468"
+      fps:
+        description: "FPS alvo no Moonlight"
+        type: choice
+        default: "120"
+        options:
+          - "120"
+          - "90"
+          - "60"
+      desligar_antivirus:
+        description: "Desligar Defender"
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+env:
+  RESOLUCAO: ${{ inputs.resolucao }}
+  TARGET_FPS: ${{ inputs.fps }}
+  DESLIGAR_ANTIVIRUS: ${{ inputs.desligar_antivirus }}
+
+jobs:
+  turbo:
+    if: github.actor == github.repository_owner
+    runs-on: ${{ inputs.runner_custom != '' && inputs.runner_custom || inputs.sistema }}
+    timeout-minutes: 360
+    steps:
+      - name: Detectar hardware e GPU
+        run: |
+          $cs = Get-CimInstance Win32_ComputerSystem
+          $cores = $cs.NumberOfLogicalProcessors
+          Write-Host "Hardware: $cores nucleos, $([math]::Round($cs.TotalPhysicalMemory / 1GB)) GB RAM"
+          Add-Content -Path $env:GITHUB_ENV -Value "CPU_CORES=$cores"
+          $gpus = Get-CimInstance Win32_VideoController
+          $gpus | ForEach-Object { Write-Host "Video: $($_.Name)" }
+          $gpuReal = $gpus | Where-Object { $_.Name -match 'NVIDIA|AMD|Radeon|Intel.*(Arc|Iris|UHD|HD Graphics)' } | Select-Object -First 1
+          if ($gpuReal) { Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=true" }
+          else { Add-Content -Path $env:GITHUB_ENV -Value "TEM_GPU=false" }
+
+      - name: Configurar OpenGL Ultra-FPS
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:TEM_GPU -eq 'true') {
+            [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", $null, "Machine")
+            exit 0
+          }
+          $release = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $asset = $release.assets | Where-Object { $_.name -match "mesa3d-.*-release-msvc\.7z$" } | Select-Object -First 1
+          $archive = "$env:TEMP\mesa3d.7z"
+          $extractDir = "$env:TEMP\mesa3d"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $archive
+          7z x $archive -o"$extractDir" -y | Out-Null
+          $sys32 = "$env:SystemRoot\System32"
+          if (-not (Test-Path "$sys32\opengl32.dll.bak")) {
+            takeown /f "$sys32\opengl32.dll" /a | Out-Null
+            icacls "$sys32\opengl32.dll" /grant "Administrators:F" | Out-Null
+            Rename-Item -Path "$sys32\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+          }
+          Copy-Item -Path "$extractDir\x64\*" -Destination $sys32 -Force
+          $syswow = "$env:SystemRoot\SysWOW64"
+          if ((Test-Path "$extractDir\x86") -and (Test-Path $syswow)) {
+            if (-not (Test-Path "$syswow\opengl32.dll.bak")) {
+              takeown /f "$syswow\opengl32.dll" /a | Out-Null
+              icacls "$syswow\opengl32.dll" /grant "Administrators:F" | Out-Null
+              Rename-Item -Path "$syswow\opengl32.dll" -NewName "opengl32.dll.bak" -Force
+            }
+            Copy-Item -Path "$extractDir\x86\*" -Destination $syswow -Force
+          }
+          $threads = if ($env:CPU_CORES) { $env:CPU_CORES } else { "4" }
+          [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", "llvmpipe", "Machine")
+          [Environment]::SetEnvironmentVariable("LP_NUM_THREADS", "$threads", "Machine")
+          [Environment]::SetEnvironmentVariable("LP_PERF", "no_mipmap,no_linear,no_mip_linear,no_tex", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_NO_ERROR", "1", "Machine")
+          [Environment]::SetEnvironmentVariable("vblank_mode", "0", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", "4.5", "Machine")
+          [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", "450", "Machine")
+          Remove-Item $archive, $extractDir -Recurse -Force
+      - name: Instalar Monitor Virtual 120Hz
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $vddRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $vddAsset = $vddRel.assets | Where-Object { $_.name -match "\.zip$" } | Select-Object -First 1
+          if ($vddAsset) {
+            $vddZip = "$env:TEMP\vdd.zip"
+            $vddDir = "C:\VirtualDisplay"
+            Invoke-WebRequest -Uri $vddAsset.browser_download_url -OutFile $vddZip
+            Expand-Archive -Path $vddZip -DestinationPath $vddDir -Force
+            $cer = Get-ChildItem -Path $vddDir -Filter "*.cer" -Recurse | Select-Object -First 1
+            if ($cer) { certutil -addstore -f "Root" $cer.FullName | Out-Null; certutil -addstore -f "TrustedPublisher" $cer.FullName | Out-Null }
+            $inf = Get-ChildItem -Path $vddDir -Filter "*.inf" -Recurse | Select-Object -First 1
+            if ($inf) { pnputil /add-driver $inf.FullName /install | Out-Null }
+            Remove-Item $vddZip -Force
+          }
+
+      - name: Configurar RDP e Sunshine
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' -Name "fDenyTSConnections" -Value 0 -Force
+          $rdp = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          Set-ItemProperty -Path $rdp -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name "SecurityLayer" -Value 1 -Force
+          New-ItemProperty -Path 'HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server\WinStations' -Name "DWMFRAMEINTERVAL" -Value 15 -PropertyType DWord -Force | Out-Null
+          New-NetFirewallRule -DisplayName "RDP-TS-TCP" -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "RDP-TS-UDP" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+
+          $sunRel = Invoke-RestMethod -Uri "https://github.com" -Headers @{ "User-Agent" = "GitHubActions" }
+          $sunAsset = $sunRel.assets | Where-Object { $_.name -match "sunshine-windows-installer\.exe$" } | Select-Object -First 1
+          $installer = "$env:TEMP\sunshine-installer.exe"
+          Invoke-WebRequest -Uri $sunAsset.browser_download_url -OutFile $installer
+          Start-Process -FilePath $installer -ArgumentList "/S" -Wait
+          Remove-Item $installer -Force
+
+          $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse | Select-Object -First 1).FullName
+          $configDir = "$(Split-Path $sunExe -Parent)\config"
+          New-Item -Path $configDir -ItemType Directory -Force | Out-Null
+          $encoder = if ($env:TEM_GPU -eq 'true') { "nvenc" } else { "software" }
+          Set-Content -Path "$configDir\sunshine.conf" -Value "origin_web_ui_allowed = wan`nfps = [$env:TARGET_FPS]`nresolutions = [$env:RESOLUCAO, 1280x720]`nencoder = $encoder`nsw_preset = superfast`nsw_tune = zerolatency`nmin_threads = $env:CPU_CORES`nchannels = 2" -Encoding ASCII
+          & $sunExe --creds Skyro "Skyro120fps!" | Out-Null
+          New-NetFirewallRule -DisplayName "Sun-TS-TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "Sun-TS-UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          Add-Content -Path $env:GITHUB_ENV -Value "SUNSHINE_EXE=$sunExe"
+
+      - name: Usuario Otimizacao e Tailscale
+        env:
+          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $password = $env:RDP_PASSWORD
+          $gerada = $false
+          if ([string]::IsNullOrWhiteSpace($password)) {
+            if ($env:REPO_PRIVATE -eq 'false') { throw "Crie o secret RDP_PASSWORD." }
+            $chars = ('ABCDEFGHJKLMNPQRSTUVWXYZ'.ToCharArray() | Get-Random -Count 5) + ('abcdefghijkmnpqrstuvwxyz'.ToCharArray() | Get-Random -Count 5) + ('23456789'.ToCharArray() | Get-Random -Count 4)
+            $password = -join ($chars | Sort-Object { Get-Random })
+            $gerada = $true
+          }
+          $secure = ConvertTo-SecureString $password -AsPlainText -Force
+          New-LocalUser -Name "Skyro" -Password $secure -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          Add-LocalGroupMember -Group "Administrators" -Member "Skyro"
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro"
+          $winlogon = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+          Set-ItemProperty -Path $winlogon -Name "AutoAdminLogon" -Value "1" -Type String
+          Set-ItemProperty -Path $winlogon -Name "DefaultUserName" -Value "Skyro" -Type String
+          Set-ItemProperty -Path $winlogon -Name "DefaultPassword" -Value $password -Type String
+
+          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
+          $partes = $env:RESOLUCAO -split 'x'
+          Set-ItemProperty -Path $ts -Name "MaxXResolution" -Value ([int]$partes[0]) -Type DWord
+          Set-ItemProperty -Path $ts -Name "MaxYResolution" -Value ([int]$partes[1]) -Type DWord
+          Set-ItemProperty -Path $ts -Name "bEnumerateHWBeforeSW" -Value 1 -Type DWord
+          Set-ItemProperty -Path $ts -Name "AVC444ModePreferred" -Value 1 -Type DWord
+          Set-ItemProperty -Path $ts -Name "AVCHardwareEncodePreferred" -Value 1 -Type DWord
+
+          $mmcss = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile'
+          if (Test-Path $mmcss) {
+            Set-ItemProperty -Path $mmcss -Name "SystemResponsiveness" -Value 0 -Type DWord
+            Set-ItemProperty -Path $mmcss -Name "NetworkThrottlingIndex" -Value 0xffffffff -Type DWord
+          }
+          if ($env:DESLIGAR_ANTIVIRUS -eq 'true') {
+            powershell.exe -NoProfile -Command 'Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true'
+          }
+          foreach ($n in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker') {
+            if (Get-Service -Name $n -ErrorAction SilentlyContinue) { Stop-Service -Name $n -Force -ErrorAction SilentlyContinue; Set-Service -Name $n -StartupType Disabled -ErrorAction SilentlyContinue }
+          }
+          Set-Service -Name Audiosrv -StartupType Automatic -ErrorAction SilentlyContinue
+          Start-Service -Name Audiosrv -ErrorAction SilentlyContinue
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+          Restart-Service -Name TermService -Force
+          if (Get-Service -Name "SunshineService" -ErrorAction SilentlyContinue) { Start-Service -Name "SunshineService" }
+          else { Start-Process -FilePath $env:SUNSHINE_EXE -WindowStyle Hidden }
+
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://tailscale.com" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up --authkey=$env:TS_KEY --hostname=gh-runner-$env:GITHUB_RUN_ID --accept-dns=false
+          $ip = $null
+          for ($i = 0; $i -lt 12 -and -not $ip; $i++) {
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+            if (-not $ip) { Start-Sleep -Seconds 5 }
+          }
+          if (-not $ip) { throw "Tailscale nao recebeu IP." }
+
+          Write-Host "================ ACESSO ================"
+          Write-Host "IP Tailscale: $ip"
+          Write-Host "Windows App (RDP 60 FPS): Usuario Skyro | Senha: $(if ($gerada) { $password } else { 'Secret RDP_PASSWORD' })"
+          Write-Host "Moonlight ($env:TARGET_FPS FPS): https://$($ip):47990 | Login: Skyro / Skyro120fps!"
+          Write-Host "========================================"
+
+          while ($true) {
+            Write-Host "----- $(Get-Date -Format 'HH:mm:ss') | CPU: $((Get-CimInstance Win32_Processor).LoadPercentage)% -----"
+            & $tsExe status
+            Start-Sleep -Seconds 55
+          }
+          
