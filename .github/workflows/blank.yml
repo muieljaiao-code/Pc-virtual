@@ -35,21 +35,51 @@ jobs:
     if: github.actor == github.repository_owner
     runs-on: ${{ inputs.sistema }}
     timeout-minutes: 360
+    env:
+      RES: ${{ inputs.resolucao }}
+      HZ: ${{ inputs.hz }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
     steps:
-      - name: Iniciar RDP, Sunshine e Mesa3D
+      - name: "1 - Tailscale e IP"
         shell: powershell
-        env:
-          RES: ${{ inputs.resolucao }}
-          HZ: ${{ inputs.hz }}
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
-          TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
-          $ErrorActionPreference = 'Continue'
           $ProgressPreference = 'SilentlyContinue'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-          # ===== 1. Usuario Skyro e Auto-Logon =====
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            throw "O secret TAILSCALE_AUTH_KEY esta vazio ou nao existe."
+          }
+
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
+
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up --authkey=$env:TS_KEY --hostname="gh-runner-$env:GITHUB_RUN_ID" --accept-dns=false --unattended --timeout=90s
+
+          $ip = $null
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 3
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
+          }
+          if (-not $ip) { throw "Tailscale nao conectou. Gere uma nova TAILSCALE_AUTH_KEY (reutilizavel)." }
+
+          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "### IP do Moonlight / RDP: ``$ip``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host ">>> IP DO MOONLIGHT / RDP: $ip"
+          Write-Host "=========================================="
+
+      - name: "2 - Usuario e RDP"
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
           $pass = $env:RDP_PASSWORD
           $gerada = $false
           if ([string]::IsNullOrWhiteSpace($pass)) {
@@ -58,6 +88,7 @@ jobs:
             $gerada = $true
           }
           Write-Host "::add-mask::$pass"
+          "SKYRO_PASS=$pass" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
           $sec = ConvertTo-SecureString $pass -AsPlainText -Force
           if (-not (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue)) {
@@ -73,7 +104,6 @@ jobs:
           Set-ItemProperty -Path $wl -Name "DefaultUserName" -Value "Skyro" -Force
           Set-ItemProperty -Path $wl -Name "DefaultPassword" -Value $pass -Force
 
-          # ===== 2. RDP (maximo de fluidez possivel) =====
           $tsc = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
           $rdp = "$tsc\WinStations\RDP-Tcp"
           Set-ItemProperty -Path $tsc -Name "fDenyTSConnections" -Value 0 -Force
@@ -84,24 +114,29 @@ jobs:
           $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
           if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
           $p = $env:RES -split 'x'
-          $rdpPol = @{
-            MaxXResolution            = [int]$p[0]
-            MaxYResolution            = [int]$p[1]
+          $pol = @{
+            MaxXResolution             = [int]$p[0]
+            MaxYResolution             = [int]$p[1]
             fEnableVirtualizedGraphics = 1
-            AVC444ModePreferred       = 1
+            AVC444ModePreferred        = 1
             AVCHardwareEncodePreferred = 1
-            fClientDisableUDP         = 0
-            VisualExperiencePolicy    = 1
-            ImageQuality              = 1
+            fClientDisableUDP          = 0
+            VisualExperiencePolicy     = 1
+            ImageQuality               = 1
           }
-          foreach ($k in $rdpPol.Keys) {
-            Set-ItemProperty -Path $ts -Name $k -Value $rdpPol[$k] -Type DWord -Force
+          foreach ($k in $pol.Keys) {
+            Set-ItemProperty -Path $ts -Name $k -Value $pol[$k] -Type DWord -Force
           }
 
           New-NetFirewallRule -DisplayName "RDP-TS"   -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
           New-NetFirewallRule -DisplayName "RDP-TS-U" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          Restart-Service TermService -Force
 
-          # ===== 3. Otimizacoes de desempenho =====
+          if ($gerada) { Write-Host "Usuario: Skyro | Senha gerada: $pass" } else { Write-Host "Usuario: Skyro | Senha: a do secret RDP_PASSWORD" }
+
+      - name: "3 - Otimizacoes"
+        shell: powershell
+        run: |
           Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -ErrorAction SilentlyContinue
           foreach ($s in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker') {
             Stop-Service $s -Force -ErrorAction SilentlyContinue
@@ -110,136 +145,148 @@ jobs:
           Set-Service Audiosrv -StartupType Automatic -ErrorAction SilentlyContinue
           Start-Service Audiosrv -ErrorAction SilentlyContinue
           powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
-          Restart-Service TermService -Force
 
-          # ===== 4. Mesa3D (OpenGL por software - llvmpipe) =====
-          try {
-            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
-            $asset = $rel.assets | Where-Object { $_.name -like "*release-msvc.7z" } | Select-Object -First 1
-            if (-not $asset) { throw "Asset do Mesa3D nao encontrado." }
-            $mesa7z = "$env:TEMP\mesa.7z"
-            Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $mesa7z
-            $mesaDir = "C:\Mesa3D"
-            New-Item -Path $mesaDir -ItemType Directory -Force | Out-Null
-            $7z = "C:\Program Files\7-Zip\7z.exe"
-            if (-not (Test-Path $7z)) { choco install 7zip -y --no-progress | Out-Null }
-            & $7z x $mesa7z "-o$mesaDir" -y | Out-Null
-            Remove-Item $mesa7z -Force
-            $mesaX64 = Join-Path $mesaDir "x64"
-            [Environment]::SetEnvironmentVariable("GALLIUM_DRIVER", "llvmpipe", "Machine")
-            [Environment]::SetEnvironmentVariable("MESA_GL_VERSION_OVERRIDE", "4.5", "Machine")
-            [Environment]::SetEnvironmentVariable("MESA_GLSL_VERSION_OVERRIDE", "450", "Machine")
-            [Environment]::SetEnvironmentVariable("LP_NUM_THREADS", "$([Environment]::ProcessorCount)", "Machine")
-            Write-Host "Mesa3D ($($rel.tag_name)) extraido em $mesaX64"
-          } catch {
-            Write-Host "Aviso: falha ao instalar Mesa3D: $_"
-            $mesaX64 = $null
+      - name: "4 - Mesa3D (OpenGL 4.5 no sistema)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
+          $asset = $rel.assets | Where-Object { $_.name -like "*release-msvc.7z" } | Select-Object -First 1
+          if (-not $asset) { throw "Asset do Mesa3D nao encontrado." }
+
+          $mesa7z = "$env:TEMP\mesa.7z"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $mesa7z
+          New-Item -Path "C:\Mesa3D" -ItemType Directory -Force | Out-Null
+          $7z = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $7z)) { choco install 7zip -y --no-progress | Out-Null }
+          & $7z x $mesa7z "-oC:\Mesa3D" -y | Out-Null
+          Remove-Item $mesa7z -Force
+
+          $envs = @{
+            GALLIUM_DRIVER             = "llvmpipe"
+            MESA_GL_VERSION_OVERRIDE   = "4.5COMPAT"
+            MESA_GLSL_VERSION_OVERRIDE = "450"
+            MESA_GLTHREAD              = "true"
+            LP_NUM_THREADS             = "$([Environment]::ProcessorCount)"
+          }
+          foreach ($k in $envs.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $envs[$k], "Machine")
           }
 
-          # ===== 5. Monitor virtual (144 Hz) =====
-          try {
-            $vrel = Invoke-RestMethod -Uri "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
-            $vasset = $vrel.assets | Where-Object { $_.name -like "*x64*setup*.exe" -or $_.name -like "*setup*x64*.exe" } | Select-Object -First 1
-            if (-not $vasset) { throw "Instalador do Virtual Display Driver nao encontrado." }
-            $vexe = "$env:TEMP\vdd-setup.exe"
-            Invoke-WebRequest -Uri $vasset.browser_download_url -OutFile $vexe
-            Start-Process -FilePath $vexe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -Wait
-            Remove-Item $vexe -Force
+          $deploy = Get-ChildItem -Path "C:\Mesa3D" -Filter "systemwidedeploy.cmd" -Recurse | Select-Object -First 1
+          if ($deploy) {
+            Push-Location $deploy.DirectoryName
+            cmd /c "`"$($deploy.FullName)`" 1"
+            Pop-Location
+            Write-Host "Mesa3D $($rel.tag_name) implantado no sistema."
+          } else {
+            Write-Host "Aviso: systemwidedeploy.cmd nao encontrado, Mesa fica so em C:\Mesa3D\x64."
+          }
 
-            $vddCfg = "C:\VirtualDisplayDriver\vdd_settings.xml"
-            if (Test-Path $vddCfg) {
-              [xml]$x = Get-Content $vddCfg
-              $res = $x.vdd_settings.resolutions
-              if ($res) {
-                $res.RemoveAll()
-                foreach ($hz in @([int]$env:HZ, 120, 60)) {
-                  $r = $x.CreateElement("resolution")
-                  foreach ($pair in @(@("width", $p[0]), @("height", $p[1]), @("refresh_rate", "$hz"))) {
-                    $e = $x.CreateElement($pair[0]); $e.InnerText = $pair[1]; $r.AppendChild($e) | Out-Null
-                  }
-                  $res.AppendChild($r) | Out-Null
+          foreach ($dll in 'libgallium_wgl.dll', 'libglapi.dll') {
+            Copy-Item "C:\Mesa3D\x64\$dll" "C:\Windows\System32" -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: "5 - Monitor virtual (144 Hz)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $p = $env:RES -split 'x'
+          $vrel = Invoke-RestMethod -Uri "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
+          $vasset = $vrel.assets | Where-Object { $_.name -like "*x64*setup*.exe" -or $_.name -like "*setup*x64*.exe" } | Select-Object -First 1
+          if (-not $vasset) { throw "Instalador do Virtual Display Driver nao encontrado." }
+          $vexe = "$env:TEMP\vdd-setup.exe"
+          Invoke-WebRequest -Uri $vasset.browser_download_url -OutFile $vexe
+
+          $proc = Start-Process -FilePath $vexe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
+          if (-not $proc.WaitForExit(120000)) { $proc.Kill(); Write-Host "Monitor virtual travou, pulando." }
+
+          $vddCfg = "C:\VirtualDisplayDriver\vdd_settings.xml"
+          if (Test-Path $vddCfg) {
+            [xml]$x = Get-Content $vddCfg
+            $res = $x.vdd_settings.resolutions
+            if ($res) {
+              $res.RemoveAll()
+              foreach ($hz in @([int]$env:HZ, 120, 60)) {
+                $r = $x.CreateElement("resolution")
+                foreach ($pair in @(@("width", $p[0]), @("height", $p[1]), @("refresh_rate", "$hz"))) {
+                  $e = $x.CreateElement($pair[0]); $e.InnerText = $pair[1]; $r.AppendChild($e) | Out-Null
                 }
-                $x.Save($vddCfg)
+                $res.AppendChild($r) | Out-Null
               }
+              $x.Save($vddCfg)
             }
-            pnputil /scan-devices | Out-Null
-            Write-Host "Monitor virtual instalado ($env:HZ Hz)."
-          } catch {
-            Write-Host "Aviso: monitor virtual nao instalado: $_"
           }
+          pnputil /scan-devices | Out-Null
+          Write-Host "Monitor virtual configurado ($env:HZ Hz)."
 
-          # ===== 6. Sunshine (Moonlight ate 180 FPS) =====
+      - name: "6 - Sunshine (Moonlight)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
           choco install sunshine -y --no-progress
           $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-          if ($sunExe) {
-            $sunDir = Split-Path $sunExe -Parent
-            if ($mesaX64 -and (Test-Path $mesaX64)) {
-              foreach ($dll in 'opengl32.dll', 'libgallium_wgl.dll', 'libglapi.dll') {
-                Copy-Item (Join-Path $mesaX64 $dll) $sunDir -Force -ErrorAction SilentlyContinue
-              }
+          if (-not $sunExe) { throw "Sunshine nao foi encontrado depois da instalacao." }
+          $sunDir = Split-Path $sunExe -Parent
+
+          $mesaX64 = "C:\Mesa3D\x64"
+          if (Test-Path $mesaX64) {
+            foreach ($dll in 'opengl32.dll', 'libgallium_wgl.dll', 'libglapi.dll') {
+              Copy-Item (Join-Path $mesaX64 $dll) $sunDir -Force -ErrorAction SilentlyContinue
             }
-            $cfg = "$sunDir\config"
-            New-Item -Path $cfg -ItemType Directory -Force | Out-Null
-            $conf = @(
-              "origin_web_ui_allowed = wan",
-              "fps = [30,60,90,120,144,180]",
-              "resolutions = [$env:RES, 1280x720]",
-              "encoder = software",
-              "sw_preset = superfast",
-              "sw_tune = zerolatency",
-              "min_threads = 4"
-            ) -join "`n"
-            Set-Content -Path "$cfg\sunshine.conf" -Value $conf -Encoding ASCII
+          }
 
-            Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
-            & $sunExe --creds Skyro $pass | Out-Null
+          $cfg = "$sunDir\config"
+          New-Item -Path $cfg -ItemType Directory -Force | Out-Null
+          $conf = @(
+            "origin_web_ui_allowed = wan",
+            "fps = [30,60,90,120,144,180]",
+            "resolutions = [$env:RES, 1280x720]",
+            "encoder = software",
+            "sw_preset = superfast",
+            "sw_tune = zerolatency",
+            "min_threads = 4"
+          ) -join "`n"
+          Set-Content -Path "$cfg\sunshine.conf" -Value $conf -Encoding ASCII
 
-            New-NetFirewallRule -DisplayName "Sun-TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
-            New-NetFirewallRule -DisplayName "Sun-UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
+          & $sunExe --creds Skyro $env:SKYRO_PASS | Out-Null
 
-            if (Get-Service SunshineService -ErrorAction SilentlyContinue) {
-              Set-Service SunshineService -StartupType Automatic
-              Start-Service SunshineService
-            } else {
-              Start-Process -FilePath $sunExe -WindowStyle Hidden
-            }
+          New-NetFirewallRule -DisplayName "Sun-TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "Sun-UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+
+          if (Get-Service SunshineService -ErrorAction SilentlyContinue) {
+            Set-Service SunshineService -StartupType Automatic
+            Start-Service SunshineService
           } else {
-            Write-Host "Aviso: Sunshine nao foi encontrado depois da instalacao."
+            Start-Process -FilePath $sunExe -WindowStyle Hidden
           }
+          Write-Host "Sunshine iniciado."
 
-          # ===== 7. Tailscale =====
-          $msi = "$env:TEMP\tailscale.msi"
-          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
-          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
-          Remove-Item $msi -Force
-
-          Start-Service Tailscale -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 3
-          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
-          & $tsExe up --authkey=$env:TS_KEY --hostname="gh-runner-$env:GITHUB_RUN_ID" --accept-dns=false
-
-          $ip = $null
-          for ($i = 0; $i -lt 15 -and -not $ip; $i++) {
-            Start-Sleep -Seconds 4
-            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
-          }
-          if (-not $ip) { throw "Tailscale nao conectou. Verifique o secret TAILSCALE_AUTH_KEY." }
-
+      - name: "7 - Manter ligado"
+        shell: powershell
+        run: |
           Write-Host ""
-          Write-Host "=============== WINDOWS APP (RDP) ==============="
-          Write-Host "Endereco: $ip"
+          Write-Host "=============== RDP ==============="
+          Write-Host "Endereco: $env:TS_IP"
           Write-Host "Usuario:  Skyro"
-          if ($gerada) { Write-Host "Senha:    $pass" } else { Write-Host "Senha:    a do seu secret RDP_PASSWORD" }
           Write-Host ""
-          Write-Host "=============== MOONLIGHT (120/144/180 FPS) ====="
-          Write-Host "Endereco no Moonlight: $ip"
-          Write-Host "Painel PIN (navegador): https://$($ip):47990"
+          Write-Host "=============== MOONLIGHT ==============="
+          Write-Host "Endereco no Moonlight: $env:TS_IP"
+          Write-Host "Painel PIN: https://$($env:TS_IP):47990"
           Write-Host "Login Sunshine: Skyro | Senha: a mesma do RDP"
-          Write-Host "Dica: no Moonlight, use FPS personalizado (144 ou 180) nas configuracoes."
-          Write-Host "=================================================="
-
+          Write-Host "Dica: no Moonlight, use FPS personalizado (144 ou 180)."
+          Write-Host "========================================="
           while ($true) {
             $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
-            Write-Host "$(Get-Date -Format 'HH:mm:ss') | IP: $ip | CPU: $cpu%"
+            Write-Host "$(Get-Date -Format 'HH:mm:ss') | IP: $env:TS_IP | CPU: $cpu%"
             Start-Sleep -Seconds 55
           }
