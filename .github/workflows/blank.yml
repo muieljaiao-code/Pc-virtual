@@ -76,7 +76,54 @@ jobs:
           Write-Host ">>> IP DO MOONLIGHT / RDP: $ip"
           Write-Host "=========================================="
 
-      - name: "2 - Usuario e RDP"
+      - name: "2 - Liberar espaco no C:"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          function Livre { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
+          Write-Host "Livre no C: antes: $(Livre) GB"
+
+          $alvos = @(
+            "C:\Android",
+            "C:\Program Files\Android",
+            "C:\Program Files (x86)\Android",
+            "C:\Julia",
+            "C:\Strawberry",
+            "C:\Miniconda",
+            "C:\mingw64",
+            "C:\SeleniumWebDrivers",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\PostgreSQL",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\Program Files\Google\Cloud SDK",
+            "C:\Users\runneradmin\.rustup",
+            "C:\Users\runneradmin\.cargo",
+            "C:\hostedtoolcache\windows"
+          )
+          $alvos += (Get-Item "C:\Ruby*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
+
+          $jobs = foreach ($a in $alvos) {
+            if (Test-Path $a) {
+              Start-Job -ScriptBlock { param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } -ArgumentList $a
+            }
+          }
+          if ($jobs) {
+            $jobs | Wait-Job -Timeout 600 | Out-Null
+            $jobs | Stop-Job -ErrorAction SilentlyContinue
+            $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
+          }
+
+          Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Livre no C: depois: $(Livre) GB"
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            Write-Host ("{0}: livre {1} GB" -f $_.Name, [math]::Round($_.Free / 1GB, 1))
+          }
+
+      - name: "3 - Usuario e RDP"
         shell: powershell
         run: |
           $ErrorActionPreference = 'Continue'
@@ -134,7 +181,7 @@ jobs:
 
           if ($gerada) { Write-Host "Usuario: Skyro | Senha gerada: $pass" } else { Write-Host "Usuario: Skyro | Senha: a do secret RDP_PASSWORD" }
 
-      - name: "3 - Otimizacoes"
+      - name: "4 - Otimizacoes"
         shell: powershell
         run: |
           Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -ErrorAction SilentlyContinue
@@ -142,17 +189,64 @@ jobs:
             Stop-Service $s -Force -ErrorAction SilentlyContinue
             Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
           }
-          Set-Service Audiosrv -StartupType Automatic -ErrorAction SilentlyContinue
-          Start-Service Audiosrv -ErrorAction SilentlyContinue
           powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
 
-      - name: "4 - Mesa3D (OpenGL 4.5 no sistema)"
+      - name: "5 - Som (placa de audio virtual)"
         shell: powershell
         continue-on-error: true
-        timeout-minutes: 10
+        timeout-minutes: 8
         run: |
           $ProgressPreference = 'SilentlyContinue'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          foreach ($s in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service $s -StartupType Automatic -ErrorAction SilentlyContinue
+            Start-Service $s -ErrorAction SilentlyContinue
+          }
+
+          $zip = "$env:TEMP\vbcable.zip"
+          $dir = "$env:TEMP\vbcable"
+          Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+
+          # Confiar no certificado do driver para instalar sem janela de confirmacao
+          Get-ChildItem $dir -Recurse -Filter *.cat | ForEach-Object {
+            $cert = (Get-AuthenticodeSignature $_.FullName).SignerCertificate
+            if ($cert) {
+              $cer = "$env:TEMP\vb.cer"
+              [IO.File]::WriteAllBytes($cer, $cert.Export('Cert'))
+              Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+            }
+          }
+
+          $setup = Get-ChildItem $dir -Recurse -Filter "VBCABLE_Setup_x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Instalador do VB-Cable nao encontrado." }
+          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -PassThru
+          if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador de audio travou, pulando." }
+
+          Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+
+          Write-Host "Dispositivos de audio encontrados:"
+          Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.Name, $_.Status) }
+
+          if (Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like "*CABLE*" }) {
+            "AUDIO_SINK=CABLE Input (VB-Audio Virtual Cable)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Som virtual instalado."
+          } else {
+            Write-Host "Aviso: placa de audio virtual nao apareceu."
+          }
+
+      - name: "6 - Mesa3D, Vulkan e extras de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          # Extras que muitos jogos pedem
+          choco install vcredist-all directx vulkan-runtime -y --no-progress
 
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
           $asset = $rel.assets | Where-Object { $_.name -like "*release-msvc.7z" } | Select-Object -First 1
@@ -191,7 +285,18 @@ jobs:
             Copy-Item "C:\Mesa3D\x64\$dll" "C:\Windows\System32" -Force -ErrorAction SilentlyContinue
           }
 
-      - name: "5 - Monitor virtual (144 Hz)"
+          # Vulkan por software (lavapipe), se vier no pacote
+          $icd = Get-ChildItem "C:\Mesa3D\x64" -Filter "lvp_icd*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($icd) {
+            $vk = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+            New-Item -Path $vk -Force | Out-Null
+            New-ItemProperty -Path $vk -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
+            Write-Host "Vulkan por software (lavapipe) registrado."
+          } else {
+            Write-Host "Aviso: lavapipe (Vulkan) nao veio nessa versao do Mesa."
+          }
+
+      - name: "7 - Monitor virtual"
         shell: powershell
         continue-on-error: true
         timeout-minutes: 6
@@ -227,7 +332,7 @@ jobs:
           pnputil /scan-devices | Out-Null
           Write-Host "Monitor virtual configurado ($env:HZ Hz)."
 
-      - name: "6 - Sunshine (Moonlight)"
+      - name: "8 - Sunshine (Moonlight)"
         shell: powershell
         continue-on-error: true
         timeout-minutes: 10
@@ -246,7 +351,7 @@ jobs:
 
           $cfg = "$sunDir\config"
           New-Item -Path $cfg -ItemType Directory -Force | Out-Null
-          $conf = @(
+          $linhas = @(
             "origin_web_ui_allowed = wan",
             "fps = [30,60,90,120,144,180]",
             "resolutions = [$env:RES, 1280x720]",
@@ -254,8 +359,9 @@ jobs:
             "sw_preset = superfast",
             "sw_tune = zerolatency",
             "min_threads = 4"
-          ) -join "`n"
-          Set-Content -Path "$cfg\sunshine.conf" -Value $conf -Encoding ASCII
+          )
+          if ($env:AUDIO_SINK) { $linhas += "audio_sink = $env:AUDIO_SINK" }
+          Set-Content -Path "$cfg\sunshine.conf" -Value ($linhas -join "`n") -Encoding ASCII
 
           Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
           & $sunExe --creds Skyro $env:SKYRO_PASS | Out-Null
@@ -269,9 +375,9 @@ jobs:
           } else {
             Start-Process -FilePath $sunExe -WindowStyle Hidden
           }
-          Write-Host "Sunshine iniciado."
+          Write-Host "Sunshine iniciado. Audio: $env:AUDIO_SINK"
 
-      - name: "7 - Manter ligado"
+      - name: "9 - Manter ligado"
         shell: powershell
         run: |
           Write-Host ""
