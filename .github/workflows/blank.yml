@@ -203,40 +203,46 @@ jobs:
             Set-Service $s -StartupType Automatic -ErrorAction SilentlyContinue
             Start-Service $s -ErrorAction SilentlyContinue
           }
+          Get-Service AudioEndpointBuilder, Audiosrv | ForEach-Object { Write-Host ("Servico {0}: {1}" -f $_.Name, $_.Status) }
 
           $zip = "$env:TEMP\vbcable.zip"
           $dir = "$env:TEMP\vbcable"
           Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip" -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Write-Host "Arquivos do pacote:"
+          Get-ChildItem $dir -Recurse | ForEach-Object { Write-Host (" - " + $_.Name) }
 
-          # Confiar no certificado do driver para instalar sem janela de confirmacao
           Get-ChildItem $dir -Recurse -Filter *.cat | ForEach-Object {
             $cert = (Get-AuthenticodeSignature $_.FullName).SignerCertificate
             if ($cert) {
               $cer = "$env:TEMP\vb.cer"
               [IO.File]::WriteAllBytes($cer, $cert.Export('Cert'))
               Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+              Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
             }
           }
 
           $setup = Get-ChildItem $dir -Recurse -Filter "VBCABLE_Setup_x64.exe" | Select-Object -First 1
           if (-not $setup) { throw "Instalador do VB-Cable nao encontrado." }
-          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -PassThru
-          if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador de audio travou, pulando." }
+          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -WorkingDirectory $setup.DirectoryName -PassThru
+          if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador de audio travou." }
+          Write-Host "Codigo de saida do instalador: $($proc.ExitCode)"
 
           Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue
-          Start-Sleep -Seconds 5
+          Start-Sleep -Seconds 8
 
-          Write-Host "Dispositivos de audio encontrados:"
+          Write-Host "Dispositivos de som:"
           Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.Name, $_.Status) }
+          Write-Host "Saidas de audio (endpoints):"
+          Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.FriendlyName, $_.Status) }
 
           if (Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like "*CABLE*" }) {
             "AUDIO_SINK=CABLE Input (VB-Audio Virtual Cable)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
             Write-Host "Som virtual instalado."
           } else {
-            Write-Host "Aviso: placa de audio virtual nao apareceu."
-          }
-
+            Write-Host "Aviso: placa de audio virtual nao apareceu. O Passo 8 vai tentar o driver do Sunshine."
+          }}
+          
       - name: "6 - Mesa3D, Vulkan e extras de PC"
         shell: powershell
         continue-on-error: true
@@ -245,7 +251,6 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-          # Extras que muitos jogos pedem
           choco install vcredist-all directx vulkan-runtime -y --no-progress
 
           $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
@@ -285,7 +290,6 @@ jobs:
             Copy-Item "C:\Mesa3D\x64\$dll" "C:\Windows\System32" -Force -ErrorAction SilentlyContinue
           }
 
-          # Vulkan por software (lavapipe), se vier no pacote
           $icd = Get-ChildItem "C:\Mesa3D\x64" -Filter "lvp_icd*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
           if ($icd) {
             $vk = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
@@ -304,17 +308,24 @@ jobs:
           $ProgressPreference = 'SilentlyContinue'
           [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
           $p = $env:RES -split 'x'
+
           $vrel = Invoke-RestMethod -Uri "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
-          $vasset = $vrel.assets | Where-Object { $_.name -like "*x64*setup*.exe" -or $_.name -like "*setup*x64*.exe" } | Select-Object -First 1
-          if (-not $vasset) { throw "Instalador do Virtual Display Driver nao encontrado." }
+          Write-Host "Arquivos da release $($vrel.tag_name):"
+          $vrel.assets | ForEach-Object { Write-Host (" - " + $_.name) }
+
+          $vasset = $vrel.assets | Where-Object { $_.name -like "*.exe" -and $_.name -like "*setup*" } | Select-Object -First 1
+          if (-not $vasset) { throw "Instalador do Virtual Display Driver nao encontrado (veja a lista acima)." }
           $vexe = "$env:TEMP\vdd-setup.exe"
           Invoke-WebRequest -Uri $vasset.browser_download_url -OutFile $vexe
 
           $proc = Start-Process -FilePath $vexe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
-          if (-not $proc.WaitForExit(120000)) { $proc.Kill(); Write-Host "Monitor virtual travou, pulando." }
+          if (-not $proc.WaitForExit(120000)) { $proc.Kill(); Write-Host "Instalador do monitor travou." }
+          Write-Host "Codigo de saida do instalador: $($proc.ExitCode)"
 
           $vddCfg = "C:\VirtualDisplayDriver\vdd_settings.xml"
           if (Test-Path $vddCfg) {
+            Write-Host "--- vdd_settings.xml ANTES ---"
+            Get-Content $vddCfg | ForEach-Object { Write-Host $_ }
             [xml]$x = Get-Content $vddCfg
             $res = $x.vdd_settings.resolutions
             if ($res) {
@@ -328,9 +339,50 @@ jobs:
               }
               $x.Save($vddCfg)
             }
+          } else {
+            Write-Host "Aviso: $vddCfg nao existe, o driver provavelmente nao foi instalado."
+          }
+
+          $mon = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*Virtual*" }
+          if ($mon) {
+            $mon | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            $mon | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
           }
           pnputil /scan-devices | Out-Null
-          Write-Host "Monitor virtual configurado ($env:HZ Hz)."
+          Start-Sleep -Seconds 5
+
+          Write-Host "Placas de video / monitores:"
+          Get-CimInstance Win32_VideoController | ForEach-Object {
+            Write-Host (" - {0} | {1}x{2} @ {3} Hz" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution, $_.CurrentRefreshRate)
+          }
+
+      - name: "7.5 - Sessao de console (corrige tela cinza)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cmdkey /generic:TERMSRV/127.0.0.2 /user:Skyro /pass:$env:SKYRO_PASS | Out-Null
+          Start-Process mstsc.exe -ArgumentList "/v:127.0.0.2"
+
+          $id = $null
+          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
+            Start-Sleep -Seconds 5
+            $linha = (query session 2>$null) | Where-Object { $_ -match "skyro" } | Select-Object -First 1
+            if ($linha -match "skyro\s+(\d+)") { $id = $Matches[1] }
+          }
+          if (-not $id) {
+            Write-Host "Aviso: a sessao do Skyro nao abriu."
+            query session
+            exit 0
+          }
+
+          Write-Host "Sessao $id encontrada, movendo para o console..."
+          schtasks /create /tn "TsconFix" /tr "tscon $id /dest:console" /sc once /st 00:00 /ru SYSTEM /f | Out-Null
+          schtasks /run /tn "TsconFix" | Out-Null
+          Start-Sleep -Seconds 5
+          schtasks /delete /tn "TsconFix" /f | Out-Null
+          query session
 
       - name: "8 - Sunshine (Moonlight)"
         shell: powershell
@@ -341,6 +393,17 @@ jobs:
           $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
           if (-not $sunExe) { throw "Sunshine nao foi encontrado depois da instalacao." }
           $sunDir = Split-Path $sunExe -Parent
+
+          if (-not $env:AUDIO_SINK) {
+            $drv = Get-ChildItem $sunDir -Recurse -Filter "install-steam-audio-drivers*" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($drv) {
+              Write-Host "Instalando o driver de audio do Sunshine..."
+              $pr = Start-Process cmd.exe -ArgumentList "/c", "`"$($drv.FullName)`"" -PassThru -WindowStyle Hidden
+              if (-not $pr.WaitForExit(60000)) { $pr.Kill() }
+            } else {
+              Write-Host "Script de audio do Sunshine nao encontrado."
+            }
+          }
 
           $mesaX64 = "C:\Mesa3D\x64"
           if (Test-Path $mesaX64) {
@@ -377,6 +440,24 @@ jobs:
           }
           Write-Host "Sunshine iniciado. Audio: $env:AUDIO_SINK"
 
+      - name: "8.5 - Diagnostico (som e video)"
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Write-Host "== Som =="
+          Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.Name, $_.Status) }
+          Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.FriendlyName, $_.Status) }
+          Write-Host "== Video =="
+          Get-CimInstance Win32_VideoController | ForEach-Object {
+            Write-Host (" - {0} | {1}x{2} @ {3} Hz" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution, $_.CurrentRefreshRate)
+          }
+          Write-Host "== Sunshine: ultimas linhas do log =="
+          $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if ($sunExe) {
+            $log = Get-ChildItem (Split-Path $sunExe -Parent) -Filter "sunshine.log" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($log) { Get-Content $log.FullName -Tail 60 | ForEach-Object { Write-Host $_ } } else { Write-Host "sunshine.log nao encontrado." }
+          }
+
       - name: "9 - Manter ligado"
         shell: powershell
         run: |
@@ -389,7 +470,7 @@ jobs:
           Write-Host "Endereco no Moonlight: $env:TS_IP"
           Write-Host "Painel PIN: https://$($env:TS_IP):47990"
           Write-Host "Login Sunshine: Skyro | Senha: a mesma do RDP"
-          Write-Host "Dica: no Moonlight, use FPS personalizado (144 ou 180)."
+          Write-Host "Dica: no Moonlight, use 60 FPS e H.264 para comecar."
           Write-Host "========================================="
           while ($true) {
             $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
