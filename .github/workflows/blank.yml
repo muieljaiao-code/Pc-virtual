@@ -241,7 +241,7 @@ jobs:
             Write-Host "Som virtual instalado."
           } else {
             Write-Host "Aviso: placa de audio virtual nao apareceu. O Passo 8 vai tentar o driver do Sunshine."
-          }}
+          }
           
       - name: "6 - Mesa3D, Vulkan e extras de PC"
         shell: powershell
@@ -300,6 +300,64 @@ jobs:
             Write-Host "Aviso: lavapipe (Vulkan) nao veio nessa versao do Mesa."
           }
 
+      - name: "6.5 - Programas e ajustes extras de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          $pacotes = @(
+            "7zip",
+            "vlc",
+            "notepadplusplus",
+            "temurin21",
+            "openal",
+            "physx",
+            "dotnet-desktopruntime",
+            "ffmpeg",
+            "steam-client"
+          )
+          foreach ($p in $pacotes) {
+            Write-Host "Instalando $p..."
+            choco install $p -y --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { Write-Host "Aviso: $p falhou (codigo $LASTEXITCODE)" }
+          }
+
+          tzutil /s "E. South America Standard Time"
+
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl" -Name "Win32PrioritySeparation" -Value 38 -Type DWord -ErrorAction SilentlyContinue
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /hibernate off
+
+          fsutil behavior set disablelastaccess 1 | Out-Null
+          Stop-Service wuauserv -Force -ErrorAction SilentlyContinue
+          Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
+
+          Write-Host "Programas e ajustes extras concluidos."
+
+      - name: "6.6 - Mais programas de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          $pacotes = @(
+            "sysinternals",
+            "hwinfo",
+            "cpu-z",
+            "windirstat",
+            "everything",
+            "winrar",
+            "paint.net",
+            "epicgameslauncher"
+          )
+          foreach ($p in $pacotes) {
+            Write-Host "Instalando $p..."
+            choco install $p -y --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { Write-Host "Aviso: $p falhou (codigo $LASTEXITCODE)" }
+          }
+          Write-Host "Programas extras concluidos."
+
       - name: "7 - Monitor virtual"
         shell: powershell
         continue-on-error: true
@@ -356,7 +414,7 @@ jobs:
           Get-CimInstance Win32_VideoController | ForEach-Object {
             Write-Host (" - {0} | {1}x{2} @ {3} Hz" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution, $_.CurrentRefreshRate)
           }
-
+          
       - name: "7.5 - Sessao de console (corrige tela cinza)"
         shell: powershell
         continue-on-error: true
@@ -383,6 +441,81 @@ jobs:
           Start-Sleep -Seconds 5
           schtasks /delete /tn "TsconFix" /f | Out-Null
           query session
+
+      - name: "7.7 - StarDesk e Discord"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $h = @{ "User-Agent" = "gh-runner" }
+          $pub = "C:\Users\Public\Desktop"
+          $ws = New-Object -ComObject WScript.Shell
+
+          # ===== StarDesk (URL oficial lida do manifesto do winget) =====
+          try {
+            $base = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/s/Stardesk/Stardesk"
+            $ultima = Invoke-RestMethod -Uri $base -Headers $h |
+              Where-Object { $_.type -eq "dir" } |
+              ForEach-Object { $_.name } |
+              Sort-Object { try { [version]$_ } catch { [version]"0.0" } } -Descending |
+              Select-Object -First 1
+            Write-Host "Versao do StarDesk no manifesto: $ultima"
+
+            $arq = Invoke-RestMethod -Uri "$base/$ultima" -Headers $h |
+              Where-Object { $_.name -like "*.installer.yaml" } | Select-Object -First 1
+            $yaml = Invoke-RestMethod -Uri $arq.download_url -Headers $h
+            $url = ([regex]::Match($yaml, 'InstallerUrl:\s*(\S+)')).Groups[1].Value
+            if (-not $url) { throw "InstallerUrl nao encontrado no manifesto." }
+            Write-Host "Baixando StarDesk de: $url"
+
+            $sd = "$env:TEMP\stardesk-setup.exe"
+            Invoke-WebRequest -Uri $url -OutFile $sd -Headers $h
+            $proc = Start-Process -FilePath $sd -ArgumentList "/S" -PassThru
+            if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador do StarDesk travou." }
+
+            $exe = Get-ChildItem "C:\Program Files", "C:\Program Files (x86)", "C:\ProgramData" -Filter "StarDesk*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notlike "*unins*" -and $_.Name -notlike "*setup*" -and $_.Name -notlike "*uninst*" } |
+              Select-Object -First 1
+            if ($exe) {
+              $lnk = $ws.CreateShortcut("$pub\StarDesk.lnk")
+              $lnk.TargetPath = $exe.FullName
+              $lnk.Save()
+              Write-Host "StarDesk instalado em $($exe.FullName)"
+            } else {
+              Write-Host "Aviso: StarDesk nao foi encontrado depois da instalacao."
+            }
+          } catch {
+            Write-Host "Aviso: falha no StarDesk: $_"
+          }
+
+          # ===== Discord (instalado dentro do usuario Skyro) =====
+          try {
+            $dsc = "C:\Users\Public\DiscordSetup.exe"
+            Invoke-WebRequest -Uri "https://discord.com/api/download?platform=win" -OutFile $dsc -MaximumRedirection 5
+            Copy-Item $dsc "$pub\DiscordSetup.exe" -Force
+
+            schtasks /create /tn "DiscordInstall" /tr "$dsc -s" /sc once /st 00:00 /ru Skyro /rp $env:SKYRO_PASS /rl HIGHEST /f | Out-Null
+            schtasks /run /tn "DiscordInstall" | Out-Null
+
+            $upd = "C:\Users\Skyro\AppData\Local\Discord\Update.exe"
+            for ($i = 0; $i -lt 24 -and -not (Test-Path $upd); $i++) { Start-Sleep -Seconds 5 }
+            schtasks /delete /tn "DiscordInstall" /f | Out-Null
+
+            if (Test-Path $upd) {
+              $lnk = $ws.CreateShortcut("$pub\Discord.lnk")
+              $lnk.TargetPath = $upd
+              $lnk.Arguments = "--processStart Discord.exe"
+              $lnk.Save()
+              Remove-Item "$pub\DiscordSetup.exe" -Force -ErrorAction SilentlyContinue
+              Write-Host "Discord instalado para o usuario Skyro."
+            } else {
+              Write-Host "Aviso: Discord nao instalou sozinho. Use o DiscordSetup.exe da area de trabalho."
+            }
+          } catch {
+            Write-Host "Aviso: falha no Discord: $_"
+          }
 
       - name: "8 - Sunshine (Moonlight)"
         shell: powershell
