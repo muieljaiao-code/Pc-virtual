@@ -1,263 +1,612 @@
-name: Windows RDP Setup
+name: RDP-e-Moonlight-144FPS
 
 on:
   workflow_dispatch:
+    inputs:
+      sistema:
+        description: "Versao do Windows"
+        type: choice
+        default: "windows-2022"
+        options:
+          - "windows-2022"
+          - "windows-latest"
+      resolucao:
+        description: "Resolucao (menor = mais FPS)"
+        type: choice
+        default: "832x468"
+        options:
+          - "1280x720"
+          - "1024x576"
+          - "960x540"
+          - "832x468"
+      hz:
+        description: "Taxa do monitor virtual"
+        type: choice
+        default: "144"
+        options:
+          - "120"
+          - "144"
 
 permissions:
   contents: read
 
 jobs:
-  configure:
-    runs-on: windows-latest
+  run:
+    if: github.actor == github.repository_owner
+    runs-on: ${{ inputs.sistema }}
     timeout-minutes: 360
-
+    env:
+      RES: ${{ inputs.resolucao }}
+      HZ: ${{ inputs.hz }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      TS_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+      REPO_PRIVATE: ${{ github.event.repository.private }}
     steps:
-      - name: Install Tailscale
-        shell: pwsh
+      - name: "1 - Tailscale e IP"
+        shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-          $url = "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi"
-          $installer = Join-Path $env:TEMP "tailscale.msi"
-          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
-
-          if (!(Test-Path $ts)) {
-              Invoke-WebRequest -Uri $url -OutFile $installer
-
-              if (!(Test-Path $installer) -or
-                  (Get-Item $installer).Length -eq 0) {
-                  throw "Download do Tailscale inválido."
-              }
-
-              $process = Start-Process msiexec.exe `
-                  -ArgumentList "/i `"$installer`" /qn /norestart" `
-                  -Wait -PassThru
-
-              Remove-Item $installer -Force -ErrorAction SilentlyContinue
-
-              if ($process.ExitCode -notin @(0, 3010)) {
-                  throw "Falha na instalação: $($process.ExitCode)"
-              }
+          if ([string]::IsNullOrWhiteSpace($env:TS_KEY)) {
+            throw "O secret TAILSCALE_AUTH_KEY esta vazio ou nao existe."
           }
 
-          if (!(Test-Path $ts)) {
-              throw "Tailscale.exe não encontrado."
-          }
+          $msi = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri "https://pkgs.tailscale.com/stable/tailscale-setup-latest-amd64.msi" -OutFile $msi
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/quiet", "/norestart" -Wait
+          Remove-Item $msi -Force
 
-          $service = Get-Service -Name Tailscale -ErrorAction Stop
-
-          if ($service.Status -ne "Running") {
-              Start-Service Tailscale
-          }
-
-          Write-Host "Tailscale instalado."
-
-      - name: Connect Tailscale
-        shell: pwsh
-        env:
-          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
-        run: |
-          $ErrorActionPreference = "Stop"
-
-          if ([string]::IsNullOrWhiteSpace($env:TAILSCALE_AUTH_KEY)) {
-              throw "Secret TAILSCALE_AUTH_KEY não configurado."
-          }
-
-          $ts = Join-Path $env:ProgramFiles "Tailscale\tailscale.exe"
-
-          $ip = & $ts ip -4 2>$null |
-              Select-Object -First 1
-
-          if ([string]::IsNullOrWhiteSpace($ip)) {
-              & $ts up `
-                  "--auth-key=$($env:TAILSCALE_AUTH_KEY)" `
-                  "--hostname=windows-rdp" `
-                  "--accept-dns=false"
-
-              if ($LASTEXITCODE -ne 0) {
-                  throw "Erro ao conectar ao Tailscale."
-              }
-          }
+          Start-Service Tailscale -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 5
+          $tsExe = "$env:ProgramFiles\Tailscale\tailscale.exe"
+          & $tsExe up --authkey=$env:TS_KEY --hostname="gh-runner-$env:GITHUB_RUN_ID" --accept-dns=false --unattended --timeout=90s
 
           $ip = $null
-
-          for ($i = 0; $i -lt 30; $i++) {
-              $result = & $ts ip -4 2>$null
-              $ip = ($result | Select-Object -First 1)
-
-              if (![string]::IsNullOrWhiteSpace($ip)) {
-                  $ip = $ip.Trim()
-                  break
-              }
-
-              Start-Sleep -Seconds 2
+          for ($i = 0; $i -lt 20 -and -not $ip; $i++) {
+            Start-Sleep -Seconds 3
+            $ip = (& $tsExe ip -4 2>$null | Select-Object -First 1)
           }
+          if (-not $ip) { throw "Tailscale nao conectou. Gere uma nova TAILSCALE_AUTH_KEY (reutilizavel)." }
 
-          if (!$ip) {
-              throw "IP Tailscale não foi atribuído."
-          }
+          "TS_IP=$ip" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "### IP do Moonlight / RDP: ``$ip``" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+          Write-Host ""
+          Write-Host "=========================================="
+          Write-Host ">>> IP DO MOONLIGHT / RDP: $ip"
+          Write-Host "=========================================="
 
-          "TAILSCALE_IP=$ip" | Out-File `
-              -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-          Write-Host "Tailscale conectado: $ip"
-
-      - name: Configure RDP
-        shell: pwsh
-        env:
-          RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      - name: "2 - Liberar espaco no C:"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 15
         run: |
-          $ErrorActionPreference = "Stop"
+          function Livre { [math]::Round((Get-PSDrive C).Free / 1GB, 1) }
+          Write-Host "Livre no C: antes: $(Livre) GB"
 
-          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-          $principal = New-Object Security.Principal.WindowsPrincipal($identity)
+          $alvos = @(
+            "C:\Android",
+            "C:\Program Files\Android",
+            "C:\Program Files (x86)\Android",
+            "C:\Julia",
+            "C:\Strawberry",
+            "C:\Miniconda",
+            "C:\mingw64",
+            "C:\SeleniumWebDrivers",
+            "C:\Program Files\MongoDB",
+            "C:\Program Files\PostgreSQL",
+            "C:\Program Files\MySQL",
+            "C:\Program Files\Microsoft SQL Server",
+            "C:\Program Files\Google\Cloud SDK",
+            "C:\Users\runneradmin\.rustup",
+            "C:\Users\runneradmin\.cargo",
+            "C:\hostedtoolcache\windows"
+          )
+          $alvos += (Get-Item "C:\Ruby*" -ErrorAction SilentlyContinue | ForEach-Object { $_.FullName })
 
-          if (!$principal.IsInRole(
-              [Security.Principal.WindowsBuiltInRole]::Administrator
-          )) {
-              throw "Execute o runner com permissões administrativas."
+          $jobs = foreach ($a in $alvos) {
+            if (Test-Path $a) {
+              Start-Job -ScriptBlock { param($p) Remove-Item -LiteralPath $p -Recurse -Force -ErrorAction SilentlyContinue } -ArgumentList $a
+            }
+          }
+          if ($jobs) {
+            $jobs | Wait-Job -Timeout 600 | Out-Null
+            $jobs | Stop-Job -ErrorAction SilentlyContinue
+            $jobs | Remove-Job -Force -ErrorAction SilentlyContinue
           }
 
-          if ([string]::IsNullOrWhiteSpace($env:RDP_PASSWORD)) {
-              throw "Secret RDP_PASSWORD não configurado."
+          Clear-RecycleBin -Force -ErrorAction SilentlyContinue
+          Remove-Item "$env:TEMP\*" -Recurse -Force -ErrorAction SilentlyContinue
+
+          Write-Host "Livre no C: depois: $(Livre) GB"
+          Get-PSDrive -PSProvider FileSystem | ForEach-Object {
+            Write-Host ("{0}: livre {1} GB" -f $_.Name, [math]::Round($_.Free / 1GB, 1))
           }
 
-          $password = ConvertTo-SecureString `
-              $env:RDP_PASSWORD -AsPlainText -Force
-
-          $user = Get-LocalUser -Name "rdpuser" `
-              -ErrorAction SilentlyContinue
-
-          if ($null -eq $user) {
-              New-LocalUser `
-                  -Name "rdpuser" `
-                  -Password $password `
-                  -Description "RDP User" `
-                  -PasswordNeverExpires
-          }
-          else {
-              Set-LocalUser `
-                  -Name "rdpuser" `
-                  -Password $password `
-                  -PasswordNeverExpires $true
-
-              Enable-LocalUser -Name "rdpuser"
-          }
-
-          $group = Get-LocalGroup -SID "S-1-5-32-555"
-          $userSid = (Get-LocalUser -Name "rdpuser").SID.Value
-
-          $members = Get-LocalGroupMember `
-              -Group $group.Name
-
-          if (!($members | Where-Object {
-              $_.SID.Value -eq $userSid
-          })) {
-              Add-LocalGroupMember `
-                  -Group $group.Name `
-                  -Member "rdpuser"
-          }
-
-          $adminGroup = Get-LocalGroup -SID "S-1-5-32-544"
-
-          $adminMembers = Get-LocalGroupMember `
-              -Group $adminGroup.Name
-
-          if (!($adminMembers | Where-Object {
-              $_.SID.Value -eq $userSid
-          })) {
-              Add-LocalGroupMember `
-                  -Group $adminGroup.Name `
-                  -Member "rdpuser"
-          }
-
-          $registry = "HKLM:\SYSTEM\CurrentControlSet\Control\Terminal Server"
-
-          Set-ItemProperty `
-              -Path $registry `
-              -Name "fDenyTSConnections" `
-              -Value 0
-
-          Set-ItemProperty `
-              -Path "$registry\WinStations\RDP-Tcp" `
-              -Name "UserAuthentication" `
-              -Value 1
-
-          Set-Service TermService -StartupType Automatic
-          Start-Service TermService
-
-          Get-NetFirewallRule -Name "Tailscale-RDP-TCP" `
-              -ErrorAction SilentlyContinue |
-              Remove-NetFirewallRule
-
-          New-NetFirewallRule `
-              -Name "Tailscale-RDP-TCP" `
-              -DisplayName "RDP through Tailscale" `
-              -Direction Inbound `
-              -Protocol TCP `
-              -LocalPort 3389 `
-              -RemoteAddress "100.64.0.0/10" `
-              -Action Allow `
-              -Profile Any
-
-          Write-Host "Configuração RDP concluída."
-
-      - name: Test RDP
-        shell: pwsh
+      - name: "3 - Usuario e RDP"
+        shell: powershell
         run: |
-          $ErrorActionPreference = "Stop"
+          $ErrorActionPreference = 'Continue'
+          $pass = $env:RDP_PASSWORD
+          $gerada = $false
+          if ([string]::IsNullOrWhiteSpace($pass)) {
+            if ($env:REPO_PRIVATE -eq 'false') { throw "Crie o secret RDP_PASSWORD." }
+            $pass = "Skyro" + (Get-Random -Minimum 1000 -Maximum 9999) + "Aa"
+            $gerada = $true
+          }
+          Write-Host "::add-mask::$pass"
+          "SKYRO_PASS=$pass" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-          $listening = $false
+          $sec = ConvertTo-SecureString $pass -AsPlainText -Force
+          if (-not (Get-LocalUser -Name "Skyro" -ErrorAction SilentlyContinue)) {
+            New-LocalUser -Name "Skyro" -Password $sec -AccountNeverExpires -PasswordNeverExpires | Out-Null
+          } else {
+            Set-LocalUser -Name "Skyro" -Password $sec
+          }
+          Add-LocalGroupMember -Group "Administrators" -Member "Skyro" -ErrorAction SilentlyContinue
+          Add-LocalGroupMember -Group "Remote Desktop Users" -Member "Skyro" -ErrorAction SilentlyContinue
 
-          for ($i = 0; $i -lt 20; $i++) {
-              $listener = Get-NetTCPConnection `
-                  -LocalPort 3389 `
-                  -State Listen `
-                  -ErrorAction SilentlyContinue
+          $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+          Set-ItemProperty -Path $wl -Name "AutoAdminLogon" -Value "1" -Force
+          Set-ItemProperty -Path $wl -Name "DefaultUserName" -Value "Skyro" -Force
+          Set-ItemProperty -Path $wl -Name "DefaultPassword" -Value $pass -Force
 
-              if ($listener) {
-                  $listening = $true
-                  break
-              }
+          $tsc = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
+          $rdp = "$tsc\WinStations\RDP-Tcp"
+          Set-ItemProperty -Path $tsc -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path $rdp -Name "SecurityLayer" -Value 1 -Force
+          New-ItemProperty -Path "$tsc\WinStations" -Name "DWMFRAMEINTERVAL" -Value 15 -PropertyType DWord -Force | Out-Null
 
-              Start-Sleep -Seconds 3
+          $ts = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\Terminal Services'
+          if (-not (Test-Path $ts)) { New-Item -Path $ts -Force | Out-Null }
+          $p = $env:RES -split 'x'
+          $pol = @{
+            MaxXResolution             = [int]$p[0]
+            MaxYResolution             = [int]$p[1]
+            fEnableVirtualizedGraphics = 1
+            AVC444ModePreferred        = 1
+            AVCHardwareEncodePreferred = 1
+            fClientDisableUDP          = 0
+            VisualExperiencePolicy     = 1
+            ImageQuality               = 1
+          }
+          foreach ($k in $pol.Keys) {
+            Set-ItemProperty -Path $ts -Name $k -Value $pol[$k] -Type DWord -Force
           }
 
-          if (!$listening) {
-              throw "O serviço RDP não está ouvindo na porta 3389."
+          New-NetFirewallRule -DisplayName "RDP-TS"   -Direction Inbound -Protocol TCP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "RDP-TS-U" -Direction Inbound -Protocol UDP -LocalPort 3389 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          Restart-Service TermService -Force
+
+          if ($gerada) { Write-Host "Usuario: Skyro | Senha gerada: $pass" } else { Write-Host "Usuario: Skyro | Senha: a do secret RDP_PASSWORD" }
+
+      - name: "4 - Otimizacoes"
+        shell: powershell
+        run: |
+          Set-MpPreference -DisableRealtimeMonitoring $true -DisableBehaviorMonitoring $true -DisableIOAVProtection $true -DisableScriptScanning $true -ErrorAction SilentlyContinue
+          foreach ($s in 'DiagTrack', 'SysMain', 'WSearch', 'Spooler', 'docker') {
+            Stop-Service $s -Force -ErrorAction SilentlyContinue
+            Set-Service $s -StartupType Disabled -ErrorAction SilentlyContinue
+          }
+          powercfg /setactive 8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c
+
+      - name: "5 - Som (placa de audio virtual)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          foreach ($s in 'AudioEndpointBuilder', 'Audiosrv') {
+            Set-Service $s -StartupType Automatic -ErrorAction SilentlyContinue
+            Start-Service $s -ErrorAction SilentlyContinue
+          }
+          Get-Service AudioEndpointBuilder, Audiosrv | ForEach-Object { Write-Host ("Servico {0}: {1}" -f $_.Name, $_.Status) }
+
+          $zip = "$env:TEMP\vbcable.zip"
+          $dir = "$env:TEMP\vbcable"
+          Invoke-WebRequest -Uri "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack43.zip" -OutFile $zip
+          Expand-Archive -Path $zip -DestinationPath $dir -Force
+          Write-Host "Arquivos do pacote:"
+          Get-ChildItem $dir -Recurse | ForEach-Object { Write-Host (" - " + $_.Name) }
+
+          Get-ChildItem $dir -Recurse -Filter *.cat | ForEach-Object {
+            $cert = (Get-AuthenticodeSignature $_.FullName).SignerCertificate
+            if ($cert) {
+              $cer = "$env:TEMP\vb.cer"
+              [IO.File]::WriteAllBytes($cer, $cert.Export('Cert'))
+              Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher | Out-Null
+              Import-Certificate -FilePath $cer -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+            }
           }
 
-          Write-Host "Porta RDP está ouvindo."
+          $setup = Get-ChildItem $dir -Recurse -Filter "VBCABLE_Setup_x64.exe" | Select-Object -First 1
+          if (-not $setup) { throw "Instalador do VB-Cable nao encontrado." }
+          $proc = Start-Process -FilePath $setup.FullName -ArgumentList "-i", "-h" -WorkingDirectory $setup.DirectoryName -PassThru
+          if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador de audio travou." }
+          Write-Host "Codigo de saida do instalador: $($proc.ExitCode)"
 
-      - name: Display Connection Information
-        shell: pwsh
-        run: |
-          $summary = @"
-          ## Windows RDP
+          Restart-Service Audiosrv -Force -ErrorAction SilentlyContinue
+          Start-Sleep -Seconds 8
 
-          - IP: $env:TAILSCALE_IP
-          - Port: 3389
-          - Username: rdpuser
-          - Password: GitHub Secret RDP_PASSWORD
-          - Network: Tailscale
-          - NLA: Enabled
-          - Status: Configured
-          "@
+          Write-Host "Dispositivos de som:"
+          Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.Name, $_.Status) }
+          Write-Host "Saidas de audio (endpoints):"
+          Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.FriendlyName, $_.Status) }
 
-          Add-Content $env:GITHUB_STEP_SUMMARY $summary
-
-          Write-Host "Configuração finalizada."
-          Write-Host "Conecte em: $($env:TAILSCALE_IP):3389"
-
-      - name: Keep session alive
-        shell: pwsh
-        run: |
-          # Mantém a VM ligada (o job termina = a máquina é destruída).
-          # Para encerrar antes, use "Cancel workflow".
-          $end = (Get-Date).AddMinutes(350)
-
-          while ((Get-Date) -lt $end) {
-              Write-Host "Ativo: $(Get-Date -Format 'HH:mm:ss')"
-              Start-Sleep -Seconds 60
+          if (Get-CimInstance Win32_SoundDevice | Where-Object { $_.Name -like "*CABLE*" }) {
+            "AUDIO_SINK=CABLE Input (VB-Audio Virtual Cable)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+            Write-Host "Som virtual instalado."
+          } else {
+            Write-Host "Aviso: placa de audio virtual nao apareceu. O Passo 8 vai tentar o driver do Sunshine."
           }
           
+      - name: "6 - Mesa3D, Vulkan e extras de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+          choco install vcredist-all directx vulkan-runtime -y --no-progress
+
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/pal1000/mesa-dist-win/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
+          $asset = $rel.assets | Where-Object { $_.name -like "*release-msvc.7z" } | Select-Object -First 1
+          if (-not $asset) { throw "Asset do Mesa3D nao encontrado." }
+
+          $mesa7z = "$env:TEMP\mesa.7z"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $mesa7z
+          New-Item -Path "C:\Mesa3D" -ItemType Directory -Force | Out-Null
+          $7z = "C:\Program Files\7-Zip\7z.exe"
+          if (-not (Test-Path $7z)) { choco install 7zip -y --no-progress | Out-Null }
+          & $7z x $mesa7z "-oC:\Mesa3D" -y | Out-Null
+          Remove-Item $mesa7z -Force
+
+          $envs = @{
+            GALLIUM_DRIVER             = "llvmpipe"
+            MESA_GL_VERSION_OVERRIDE   = "4.5COMPAT"
+            MESA_GLSL_VERSION_OVERRIDE = "450"
+            MESA_GLTHREAD              = "true"
+            LP_NUM_THREADS             = "$([Environment]::ProcessorCount)"
+          }
+          foreach ($k in $envs.Keys) {
+            [Environment]::SetEnvironmentVariable($k, $envs[$k], "Machine")
+          }
+
+          $deploy = Get-ChildItem -Path "C:\Mesa3D" -Filter "systemwidedeploy.cmd" -Recurse | Select-Object -First 1
+          if ($deploy) {
+            Push-Location $deploy.DirectoryName
+            cmd /c "`"$($deploy.FullName)`" 1"
+            Pop-Location
+            Write-Host "Mesa3D $($rel.tag_name) implantado no sistema."
+          } else {
+            Write-Host "Aviso: systemwidedeploy.cmd nao encontrado, Mesa fica so em C:\Mesa3D\x64."
+          }
+
+          foreach ($dll in 'libgallium_wgl.dll', 'libglapi.dll') {
+            Copy-Item "C:\Mesa3D\x64\$dll" "C:\Windows\System32" -Force -ErrorAction SilentlyContinue
+          }
+
+          $icd = Get-ChildItem "C:\Mesa3D\x64" -Filter "lvp_icd*.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($icd) {
+            $vk = "HKLM:\SOFTWARE\Khronos\Vulkan\Drivers"
+            New-Item -Path $vk -Force | Out-Null
+            New-ItemProperty -Path $vk -Name $icd.FullName -Value 0 -PropertyType DWord -Force | Out-Null
+            Write-Host "Vulkan por software (lavapipe) registrado."
+          } else {
+            Write-Host "Aviso: lavapipe (Vulkan) nao veio nessa versao do Mesa."
+          }
+
+      - name: "6.5 - Programas e ajustes extras de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          $pacotes = @(
+            "7zip",
+            "vlc",
+            "notepadplusplus",
+            "temurin21",
+            "openal",
+            "physx",
+            "dotnet-desktopruntime",
+            "ffmpeg",
+            "steam-client"
+          )
+          foreach ($p in $pacotes) {
+            Write-Host "Instalando $p..."
+            choco install $p -y --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { Write-Host "Aviso: $p falhou (codigo $LASTEXITCODE)" }
+          }
+
+          tzutil /s "E. South America Standard Time"
+
+          Set-ItemProperty -Path "HKLM:\SYSTEM\CurrentControlSet\Control\PriorityControl" -Name "Win32PrioritySeparation" -Value 38 -Type DWord -ErrorAction SilentlyContinue
+
+          powercfg /change standby-timeout-ac 0
+          powercfg /change monitor-timeout-ac 0
+          powercfg /hibernate off
+
+          fsutil behavior set disablelastaccess 1 | Out-Null
+          Stop-Service wuauserv -Force -ErrorAction SilentlyContinue
+          Set-Service wuauserv -StartupType Disabled -ErrorAction SilentlyContinue
+
+          Write-Host "Programas e ajustes extras concluidos."
+
+      - name: "6.6 - Mais programas de PC"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 25
+        run: |
+          $pacotes = @(
+            "sysinternals",
+            "hwinfo",
+            "cpu-z",
+            "windirstat",
+            "everything",
+            "winrar",
+            "paint.net",
+            "epicgameslauncher"
+          )
+          foreach ($p in $pacotes) {
+            Write-Host "Instalando $p..."
+            choco install $p -y --no-progress --limit-output
+            if ($LASTEXITCODE -ne 0) { Write-Host "Aviso: $p falhou (codigo $LASTEXITCODE)" }
+          }
+          Write-Host "Programas extras concluidos."
+
+      - name: "7 - Monitor virtual"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $p = $env:RES -split 'x'
+
+          $vrel = Invoke-RestMethod -Uri "https://api.github.com/repos/VirtualDrivers/Virtual-Display-Driver/releases/latest" -Headers @{ "User-Agent" = "gh-runner" }
+          Write-Host "Arquivos da release $($vrel.tag_name):"
+          $vrel.assets | ForEach-Object { Write-Host (" - " + $_.name) }
+
+          $vasset = $vrel.assets | Where-Object { $_.name -like "*.exe" -and $_.name -like "*setup*" } | Select-Object -First 1
+          if (-not $vasset) { throw "Instalador do Virtual Display Driver nao encontrado (veja a lista acima)." }
+          $vexe = "$env:TEMP\vdd-setup.exe"
+          Invoke-WebRequest -Uri $vasset.browser_download_url -OutFile $vexe
+
+          $proc = Start-Process -FilePath $vexe -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART" -PassThru
+          if (-not $proc.WaitForExit(120000)) { $proc.Kill(); Write-Host "Instalador do monitor travou." }
+          Write-Host "Codigo de saida do instalador: $($proc.ExitCode)"
+
+          $vddCfg = "C:\VirtualDisplayDriver\vdd_settings.xml"
+          if (Test-Path $vddCfg) {
+            Write-Host "--- vdd_settings.xml ANTES ---"
+            Get-Content $vddCfg | ForEach-Object { Write-Host $_ }
+            [xml]$x = Get-Content $vddCfg
+            $res = $x.vdd_settings.resolutions
+            if ($res) {
+              $res.RemoveAll()
+              foreach ($hz in @([int]$env:HZ, 120, 60)) {
+                $r = $x.CreateElement("resolution")
+                foreach ($pair in @(@("width", $p[0]), @("height", $p[1]), @("refresh_rate", "$hz"))) {
+                  $e = $x.CreateElement($pair[0]); $e.InnerText = $pair[1]; $r.AppendChild($e) | Out-Null
+                }
+                $res.AppendChild($r) | Out-Null
+              }
+              $x.Save($vddCfg)
+            }
+          } else {
+            Write-Host "Aviso: $vddCfg nao existe, o driver provavelmente nao foi instalado."
+          }
+
+          $mon = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -like "*Virtual*" }
+          if ($mon) {
+            $mon | Disable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            $mon | Enable-PnpDevice -Confirm:$false -ErrorAction SilentlyContinue
+          }
+          pnputil /scan-devices | Out-Null
+          Start-Sleep -Seconds 5
+
+          Write-Host "Placas de video / monitores:"
+          Get-CimInstance Win32_VideoController | ForEach-Object {
+            Write-Host (" - {0} | {1}x{2} @ {3} Hz" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution, $_.CurrentRefreshRate)
+          }
+          
+      - name: "7.5 - Sessao de console (corrige tela cinza)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          cmdkey /generic:TERMSRV/127.0.0.2 /user:Skyro /pass:$env:SKYRO_PASS | Out-Null
+          Start-Process mstsc.exe -ArgumentList "/v:127.0.0.2"
+
+          $id = $null
+          for ($i = 0; $i -lt 12 -and -not $id; $i++) {
+            Start-Sleep -Seconds 5
+            $linha = (query session 2>$null) | Where-Object { $_ -match "skyro" } | Select-Object -First 1
+            if ($linha -match "skyro\s+(\d+)") { $id = $Matches[1] }
+          }
+          if (-not $id) {
+            Write-Host "Aviso: a sessao do Skyro nao abriu."
+            query session
+            exit 0
+          }
+
+          Write-Host "Sessao $id encontrada, movendo para o console..."
+          schtasks /create /tn "TsconFix" /tr "tscon $id /dest:console" /sc once /st 00:00 /ru SYSTEM /f | Out-Null
+          schtasks /run /tn "TsconFix" | Out-Null
+          Start-Sleep -Seconds 5
+          schtasks /delete /tn "TsconFix" /f | Out-Null
+          query session
+
+      - name: "7.7 - StarDesk e Discord"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $h = @{ "User-Agent" = "gh-runner" }
+          $pub = "C:\Users\Public\Desktop"
+          $ws = New-Object -ComObject WScript.Shell
+
+          # ===== StarDesk (URL oficial lida do manifesto do winget) =====
+          try {
+            $base = "https://api.github.com/repos/microsoft/winget-pkgs/contents/manifests/s/Stardesk/Stardesk"
+            $ultima = Invoke-RestMethod -Uri $base -Headers $h |
+              Where-Object { $_.type -eq "dir" } |
+              ForEach-Object { $_.name } |
+              Sort-Object { try { [version]$_ } catch { [version]"0.0" } } -Descending |
+              Select-Object -First 1
+            Write-Host "Versao do StarDesk no manifesto: $ultima"
+
+            $arq = Invoke-RestMethod -Uri "$base/$ultima" -Headers $h |
+              Where-Object { $_.name -like "*.installer.yaml" } | Select-Object -First 1
+            $yaml = Invoke-RestMethod -Uri $arq.download_url -Headers $h
+            $url = ([regex]::Match($yaml, 'InstallerUrl:\s*(\S+)')).Groups[1].Value
+            if (-not $url) { throw "InstallerUrl nao encontrado no manifesto." }
+            Write-Host "Baixando StarDesk de: $url"
+
+            $sd = "$env:TEMP\stardesk-setup.exe"
+            Invoke-WebRequest -Uri $url -OutFile $sd -Headers $h
+            $proc = Start-Process -FilePath $sd -ArgumentList "/S" -PassThru
+            if (-not $proc.WaitForExit(180000)) { $proc.Kill(); Write-Host "Instalador do StarDesk travou." }
+
+            $exe = Get-ChildItem "C:\Program Files", "C:\Program Files (x86)", "C:\ProgramData" -Filter "StarDesk*.exe" -Recurse -ErrorAction SilentlyContinue |
+              Where-Object { $_.Name -notlike "*unins*" -and $_.Name -notlike "*setup*" -and $_.Name -notlike "*uninst*" } |
+              Select-Object -First 1
+            if ($exe) {
+              $lnk = $ws.CreateShortcut("$pub\StarDesk.lnk")
+              $lnk.TargetPath = $exe.FullName
+              $lnk.Save()
+              Write-Host "StarDesk instalado em $($exe.FullName)"
+            } else {
+              Write-Host "Aviso: StarDesk nao foi encontrado depois da instalacao."
+            }
+          } catch {
+            Write-Host "Aviso: falha no StarDesk: $_"
+          }
+
+          # ===== Discord (instalado dentro do usuario Skyro) =====
+          try {
+            $dsc = "C:\Users\Public\DiscordSetup.exe"
+            Invoke-WebRequest -Uri "https://discord.com/api/download?platform=win" -OutFile $dsc -MaximumRedirection 5
+            Copy-Item $dsc "$pub\DiscordSetup.exe" -Force
+
+            schtasks /create /tn "DiscordInstall" /tr "$dsc -s" /sc once /st 00:00 /ru Skyro /rp $env:SKYRO_PASS /rl HIGHEST /f | Out-Null
+            schtasks /run /tn "DiscordInstall" | Out-Null
+
+            $upd = "C:\Users\Skyro\AppData\Local\Discord\Update.exe"
+            for ($i = 0; $i -lt 24 -and -not (Test-Path $upd); $i++) { Start-Sleep -Seconds 5 }
+            schtasks /delete /tn "DiscordInstall" /f | Out-Null
+
+            if (Test-Path $upd) {
+              $lnk = $ws.CreateShortcut("$pub\Discord.lnk")
+              $lnk.TargetPath = $upd
+              $lnk.Arguments = "--processStart Discord.exe"
+              $lnk.Save()
+              Remove-Item "$pub\DiscordSetup.exe" -Force -ErrorAction SilentlyContinue
+              Write-Host "Discord instalado para o usuario Skyro."
+            } else {
+              Write-Host "Aviso: Discord nao instalou sozinho. Use o DiscordSetup.exe da area de trabalho."
+            }
+          } catch {
+            Write-Host "Aviso: falha no Discord: $_"
+          }
+
+      - name: "8 - Sunshine (Moonlight)"
+        shell: powershell
+        continue-on-error: true
+        timeout-minutes: 10
+        run: |
+          choco install sunshine -y --no-progress
+          $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if (-not $sunExe) { throw "Sunshine nao foi encontrado depois da instalacao." }
+          $sunDir = Split-Path $sunExe -Parent
+
+          if (-not $env:AUDIO_SINK) {
+            $drv = Get-ChildItem $sunDir -Recurse -Filter "install-steam-audio-drivers*" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($drv) {
+              Write-Host "Instalando o driver de audio do Sunshine..."
+              $pr = Start-Process cmd.exe -ArgumentList "/c", "`"$($drv.FullName)`"" -PassThru -WindowStyle Hidden
+              if (-not $pr.WaitForExit(60000)) { $pr.Kill() }
+            } else {
+              Write-Host "Script de audio do Sunshine nao encontrado."
+            }
+          }
+
+          $mesaX64 = "C:\Mesa3D\x64"
+          if (Test-Path $mesaX64) {
+            foreach ($dll in 'opengl32.dll', 'libgallium_wgl.dll', 'libglapi.dll') {
+              Copy-Item (Join-Path $mesaX64 $dll) $sunDir -Force -ErrorAction SilentlyContinue
+            }
+          }
+
+          $cfg = "$sunDir\config"
+          New-Item -Path $cfg -ItemType Directory -Force | Out-Null
+          $linhas = @(
+            "origin_web_ui_allowed = wan",
+            "fps = [30,60,90,120,144,180]",
+            "resolutions = [$env:RES, 1280x720]",
+            "encoder = software",
+            "sw_preset = superfast",
+            "sw_tune = zerolatency",
+            "min_threads = 4"
+          )
+          if ($env:AUDIO_SINK) { $linhas += "audio_sink = $env:AUDIO_SINK" }
+          Set-Content -Path "$cfg\sunshine.conf" -Value ($linhas -join "`n") -Encoding ASCII
+
+          Stop-Service SunshineService -Force -ErrorAction SilentlyContinue
+          & $sunExe --creds Skyro $env:SKYRO_PASS | Out-Null
+
+          New-NetFirewallRule -DisplayName "Sun-TCP" -Direction Inbound -Protocol TCP -LocalPort 47984,47989,47990,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+          New-NetFirewallRule -DisplayName "Sun-UDP" -Direction Inbound -Protocol UDP -LocalPort 47998,47999,48000,48002,48010 -RemoteAddress 100.64.0.0/10 -Action Allow | Out-Null
+
+          if (Get-Service SunshineService -ErrorAction SilentlyContinue) {
+            Set-Service SunshineService -StartupType Automatic
+            Start-Service SunshineService
+          } else {
+            Start-Process -FilePath $sunExe -WindowStyle Hidden
+          }
+          Write-Host "Sunshine iniciado. Audio: $env:AUDIO_SINK"
+
+      - name: "8.5 - Diagnostico (som e video)"
+        shell: powershell
+        continue-on-error: true
+        run: |
+          Write-Host "== Som =="
+          Get-CimInstance Win32_SoundDevice | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.Name, $_.Status) }
+          Get-PnpDevice -Class AudioEndpoint -ErrorAction SilentlyContinue | ForEach-Object { Write-Host (" - {0} ({1})" -f $_.FriendlyName, $_.Status) }
+          Write-Host "== Video =="
+          Get-CimInstance Win32_VideoController | ForEach-Object {
+            Write-Host (" - {0} | {1}x{2} @ {3} Hz" -f $_.Name, $_.CurrentHorizontalResolution, $_.CurrentVerticalResolution, $_.CurrentRefreshRate)
+          }
+          Write-Host "== Sunshine: ultimas linhas do log =="
+          $sunExe = (Get-ChildItem -Path "C:\Program Files*" -Filter "sunshine.exe" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+          if ($sunExe) {
+            $log = Get-ChildItem (Split-Path $sunExe -Parent) -Filter "sunshine.log" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($log) { Get-Content $log.FullName -Tail 60 | ForEach-Object { Write-Host $_ } } else { Write-Host "sunshine.log nao encontrado." }
+          }
+
+      - name: "9 - Manter ligado"
+        shell: powershell
+        run: |
+          Write-Host ""
+          Write-Host "=============== RDP ==============="
+          Write-Host "Endereco: $env:TS_IP"
+          Write-Host "Usuario:  Skyro"
+          Write-Host ""
+          Write-Host "=============== MOONLIGHT ==============="
+          Write-Host "Endereco no Moonlight: $env:TS_IP"
+          Write-Host "Painel PIN: https://$($env:TS_IP):47990"
+          Write-Host "Login Sunshine: Skyro | Senha: a mesma do RDP"
+          Write-Host "Dica: no Moonlight, use 60 FPS e H.264 para comecar."
+          Write-Host "========================================="
+          while ($true) {
+            $cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average
+            Write-Host "$(Get-Date -Format 'HH:mm:ss') | IP: $env:TS_IP | CPU: $cpu%"
+            Start-Sleep -Seconds 55
+          }
